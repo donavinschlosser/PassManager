@@ -1,0 +1,13 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: PassManager
+Upstream-Contact: Kristopher <kristopher@your-email.com>
+Source: <url of your GitHub repository>
+
+Files: *
+Copyright: 2025 Kristopher
+License: UNKNOWN (Placeholder)
+ Please choose a license (e.g., MIT, GPL) and update this file once the project is on GitHub.
+
+Files: debian/*
+Copyright: 2025 Kristopher
+License: UNKNOWN

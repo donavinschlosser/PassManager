@@ -1,0 +1,15 @@
+Source: passmanager
+Section: utils
+Priority: optional
+Maintainer: Kristopher <donavinschlosser@live.com>
+Build-Depends: 
+ debhelper-compat (= 13),
+ qtbase5-dev,
+ g++ (>= 13),
+ libssl-dev
+
+Package: passmanager
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, libqt5widgets5, libqt5gui5, libqt5core5a, openssl
+Description: Simple Offline Encrypted Password Manager
+ A simple, offline, and encrypted password manager featuring secure password and passphrase generation. It stores all data in a single encrypted vault file locally.

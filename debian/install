@@ -1,0 +1,15 @@
+# Installs the compiled binary (PassManager) into the standard user binary directory.
+PassManager /usr/bin
+
+# Installs the application menu launcher file into the standard application directory.
+passmanager.desktop /usr/share/applications
+
+# Installs the icon file (NOW NAMED passmanager.png) into the standard application icon directory.
+# The destination file name MUST match the Icon= field in the .desktop file.
+passmanager.png /usr/share/icons/hicolor/512x512/apps/passmanager.png
+
+# Installs application data (words.txt) to a safe, application-specific location.
+words.txt /usr/share/passmanager/
+
+# ADDED LINE: Installs icon to the generic pixmaps folder as a fallback
+passmanager.png /usr/share/pixmaps/

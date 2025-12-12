@@ -1,0 +1,7 @@
+#!/usr/bin/make -f
+# Simple rules file for Qt projects using debhelper.
+
+export QT_SELECT=qt5
+
+%:
+	dh $@ --buildsystem=qmake

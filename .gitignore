@@ -1,0 +1,13 @@
+# Compiled binary/executable
+PassManager
+
+# Compiled .deb package
+*.deb
+
+# Debian packaging build/temp files
+debian/*.debhelper
+debian/files
+debian/PassManager.substvars
+debian/tmp/
+debian/*.log
+
