@@ -15,7 +15,7 @@
 * **Secure Generation:** Includes tools for creating complex, randomized passwords and long, memorable passphrases.
 * **Native Feel:** Developed using Qt for a responsive, clean, native desktop experience.
 
-## ⬇️ Installation (For Debian/Ubuntu/ZorinOS)
+## ⬇️ Installation (For Linux Mint/Ubuntu/ZorinOS and other Debian Based OSs)
 
 The easiest way to install PassManager is using the provided Debian package.
 
