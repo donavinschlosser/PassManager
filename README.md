@@ -1,6 +1,6 @@
 # 🔒 PassManager: Simple, Secure Password Vault for Linux
 
-**PassManager** is a native, offline, and encrypted password management solution designed for Linux distributions like ZorinOS, Ubuntu, and Debian. It provides a simple, dedicated application for generating and securely storing your sensitive credentials.
+**PassManager** is a native, offline, and encrypted password management solution designed for Linux distributions like ZorinOS, Ubuntu, and Debian. It provides a simple, dedicated application for generating and securely storing your sensitive credentials. Along with various ways to generate random passwords in unique ways!
 
 <img width="256" height="256" alt="passmanager" src="https://github.com/user-attachments/assets/fc5500f8-48cc-41c8-b45a-778d334f8197" />
 
