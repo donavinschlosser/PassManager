@@ -2,7 +2,8 @@
 
 **PassManager** is a native, offline, and encrypted password management solution designed for Linux distributions like ZorinOS, Ubuntu, and Debian. It provides a simple, dedicated application for generating and securely storing your sensitive credentials. Along with various ways to generate random passwords in unique ways!
 
-<img width="256" height="256" alt="passmanager" src="https://github.com/user-attachments/assets/fc5500f8-48cc-41c8-b45a-778d334f8197" />
+![PassMan Logo](passmanager.png)
+
 
 ---
 
@@ -12,12 +13,18 @@ This is a **major update** focused on passphrase improvements and backward compa
 
 - **Full Multi-Language / Custom Word List Support** — Load custom word lists in any language for passphrase generation via `~/.config/PassManager/wordlists/`
 - **New Capitalization Options** — Choose from 5 styles: None, Random, First letter, Last letter, First & Last
-- **Extended Character Password Length** — Now adjustable from **4 to 45 characters** (previously 5-20)
+- **Extended Passphrase Word Length** — Now adjustable from **4 to 45 WORDS!** (previously 5-20)
 - **Major UI Improvements** — Better passphrase generator layout, high-DPI scaling fixes, proper QScrollArea integration
 - **Full Backward Compatibility** — v1.0 password vaults now work seamlessly; automatic migration on first open
 - **AppImage Packaging** — Portable Linux package alongside the existing .deb
 - **Security Hardening** — PBKDF2 600,000 iterations, HMAC-SHA256 integrity verification, secure memory clearing, rate limiting, and more
 - **Various Usability Improvements** — Search debouncing, password strength meter, clipboard auto-clear
+
+![PassMan Password Phrase Generator](PassManWordphrasegen.png)
+
+## Version 1.1 Downloads (Linux ONLY for right now, Windows in future)
+
+**[Releases page Version 1.1](https://codeberg.org/donavinschlosser/PassManager/releases/tag/v1.1)**
 
 ---
 
