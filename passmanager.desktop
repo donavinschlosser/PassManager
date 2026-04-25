@@ -1,11 +1,11 @@
 [Desktop Entry]
-Version=1.0
+Version=1.1
 Name=PassManager
-Comment=A simple, offline, and encrypted password manager featuring secure password and passphrase generation.
+Comment=A simple, offline, and encrypted password manager featuring secure password and passphrase generation with multi-language word list support.
 Exec=/usr/bin/PassManager
 Icon=passmanager
 Terminal=false
 Type=Application
 Categories=Utility;Security;
-Keywords=password;manager;security;vault;
+Keywords=password;manager;security;vault;passphrase;generator;
 StartupNotify=true

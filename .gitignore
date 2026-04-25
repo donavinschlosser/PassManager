@@ -11,3 +11,19 @@ debian/PassManager.substvars
 debian/tmp/
 debian/*.log
 
+# Qt build artifacts
+*.o
+*.moc
+moc_*.cpp
+moc_predefs.h
+
+# AppImage build files
+PassManager.AppDir/
+appimagetool
+build-appimage.sh
+pkg-build/
+*.AppImage
+
+# Build documentation
+BUILD_COMMANDS.md
+

@@ -1,3 +1,30 @@
+passmanager (1.1-1) UNRELEASED; urgency=high
+
+  * PassManager v1.1 - Security & High-DPI Release
+  * SECURITY: PBKDF2 iterations increased to 600,000 (OWASP 2023 standard)
+  * SECURITY: Salt size increased to 16 bytes (from 8)
+  * SECURITY: HMAC-SHA256 vault integrity verification
+  * SECURITY: Secure memory clearing for sensitive data after use
+  * SECURITY: Minimum master password length increased to 12 characters
+  * SECURITY: Rate limiting on login attempts (progressive delays)
+  * SECURITY: Password strength meter with entropy display
+  * SECURITY: Clipboard auto-clear after 30 seconds
+  * SECURITY: Password change requires current password verification
+  * SECURITY: CSV export warning with restrictive file permissions (0600)
+  * UI: HIGH-DPI scaling support for crisp rendering on HiDPI displays
+  * UI: Fixed layout issues - no more text cut-off on radio buttons
+  * UI: Shortened radio button labels with tooltips for clarity
+  * PERFORMANCE: Search debouncing (200ms delay) for large vaults
+  * Added: Multi-language/custom word list support
+  * Added: Capitalization style options (none, random, first, last, both)
+  * Added: Extended password length (12-45 characters)
+  * Added: Word list management UI with add/refresh functionality
+  * Added: AppImage build support with portable packaging
+  * Backward compatible with v1.0 vaults
+  * Official repository: https://codeberg.org/donavinschlosser/PassManager
+
+ -- Kristopher <donavinschlosser@live.com>  Sat, 25 Apr 2026 20:20:00 +0800
+
 passmanager (1.0-1) UNRELEASED; urgency=medium
 
   * Initial release of PassManager.
