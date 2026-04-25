@@ -13,7 +13,7 @@ This is a **major update** focused on passphrase improvements and backward compa
 
 - **Full Multi-Language / Custom Word List Support** — Load custom word lists in any language for passphrase generation via `~/.config/PassManager/wordlists/`
 - **New Capitalization Options** — Choose from 5 styles: None, Random, First letter, Last letter, First & Last
-- **Extended Passphrase Word Length** — Now adjustable from **4 to 45 WORDS!** (previously 5-20)
+- **Extended Passphrase Word Length** — Now adjustable from **4 to 35 WORDS!** (previously 5-20)
 - **Major UI Improvements** — Better passphrase generator layout, high-DPI scaling fixes, proper QScrollArea integration
 - **Full Backward Compatibility** — v1.0 password vaults now work seamlessly; automatic migration on first open
 - **AppImage Packaging** — Portable Linux package alongside the existing .deb
