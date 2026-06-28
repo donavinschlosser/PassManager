@@ -1,5 +1,22 @@
 /**
- * PassManager v1.1 - Secure Password & Passphrase Generator with Encrypted Vault
+ * PassManager v1.2 - Secure Password & Passphrase Generator with Encrypted Vault
+ * 
+ * New in v1.2 (Performance & Reliability Update):
+ * - CRITICAL FIX: Debounced autosave (2s delay) - no more re-encrypting on every keystroke
+ * - CRITICAL FIX: blockSignals during table population prevents recursive save triggers
+ * - CRITICAL FIX: Transactional vault writes (.tmp + rename) prevent corruption on crash
+ * - CRITICAL FIX: Password change verification now correctly parses v1.1 vault format
+ * - SECURITY: Fixed EVP_CIPHER_CTX memory leaks on all error paths in encrypt/decrypt
+ * - SECURITY: deriveKey now uses proper UTF-8 byte length (fixes non-ASCII passwords)
+ * - SECURITY: secureClear of plaintext after vault load and password change
+ * - SECURITY: Encryption failure check prevents writing empty vault files
+ * - SECURITY: CSV import now handles quoted fields with embedded commas
+ * - SECURITY: Save on close ensures no data loss
+ * - UI: Applied Autobahn Defender dark theme for consistent branding
+ * - UI: Enhanced spinbox styling for better touch targets
+ * - NEW: 2FA Token Manager tab - TOTP code generation with manual entry and QR image scanning
+ * - NEW: Security Score tab - analyzes vault for uniqueness, complexity, and brute-force resistance
+ * - NEW: Separate backup/restore for passwords (CSV) and 2FA tokens (JSON)
  * 
  * New in v1.1 (Security & Usability Update):
  * - CRITICAL: Increased PBKDF2 iterations from 2000 to 600,000 (OWASP 2023 standard)
@@ -69,6 +86,29 @@
 #include <QRegularExpressionValidator>  // v1.2: Qt6 compatibility
 #include <QRegularExpression>          // v1.2: Qt6 compatibility
 #include <cmath>                      // v1.2: For log2 in entropy calculation
+#include <QSysInfo>
+#include <QImage>                     // v1.2: For QR code image loading
+#include <QPixmap>                     // v1.2: For QR code display
+#include <QLabel>
+#include <QDialog>
+#include <QFormLayout>
+#include <QComboBox>
+#include <QSpinBox>
+#include <QDialogButtonBox>
+#include <QElapsedTimer>
+#include <QUrl>                       // v1.2: For URL decoding in otpauth URI parsing
+#include <QSet>                       // v1.2: For uniqueness counting in security score
+#include <QRegularExpression>          // Already included, but needed for JSON import parsing
+#include <QUuid>                     // v1.2: For generating UUIDs in Aegis export format
+#include <QInputDialog>             // v1.2: For format selection dialog in 2FA export
+
+// v1.2: TOTP support - HMAC-SHA1 based time-based one-time passwords
+#include <openssl/hmac.h>
+#include <openssl/sha.h>
+// v1.2: QR code scanning via zbar
+#include <zbar.h>
+// v1.2: QR code generation for display
+#include <qrencode.h>
 
 // --- OPENSSL HEADERS ---
 #include <openssl/evp.h>
@@ -98,8 +138,8 @@ const QString VAULT_FILENAME = VAULT_DIR + "/vault.dat";
 const QString CONFIG_FILENAME = VAULT_DIR + "/vault_config.dat";
 const QString VAULT_BACKUP_DIR = VAULT_DIR + "/backups";
 
-// --- VERSION 1.1 ---
-const QString APP_VERSION = "1.1";
+// --- VERSION 1.2 ---
+const QString APP_VERSION = "1.2";
 const QString DEVELOPER_NAME = "Donavin Schlosser";
 const QString DEVELOPER_EMAIL = "Donavinschlosser@live.com";
 
@@ -121,16 +161,22 @@ class LoginDialog;
 
 // --- 1. OPENSSL CRYPTO FUNCTIONS ---
 QByteArray encrypt(const QByteArray& plainText, const QByteArray& key, const QByteArray& iv) {
-    EVP_CIPHER_CTX *ctx;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     int len;
     int ciphertext_len;
     QByteArray ciphertext(plainText.size() + AES_BLOCK_SIZE, '\0');
 
-    if (!(ctx = EVP_CIPHER_CTX_new())) return QByteArray();
-    if (1 != EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, (const unsigned char*)key.constData(), (const unsigned char*)iv.constData())) return QByteArray();
-    if (1 != EVP_EncryptUpdate(ctx, (unsigned char*)ciphertext.data(), &len, (const unsigned char*)plainText.constData(), plainText.size())) return QByteArray();
+    if (!ctx) return QByteArray();
+    if (1 != EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, (const unsigned char*)key.constData(), (const unsigned char*)iv.constData())) {
+        EVP_CIPHER_CTX_free(ctx); return QByteArray();
+    }
+    if (1 != EVP_EncryptUpdate(ctx, (unsigned char*)ciphertext.data(), &len, (const unsigned char*)plainText.constData(), plainText.size())) {
+        EVP_CIPHER_CTX_free(ctx); return QByteArray();
+    }
     ciphertext_len = len;
-    if (1 != EVP_EncryptFinal_ex(ctx, (unsigned char*)ciphertext.data() + len, &len)) return QByteArray();
+    if (1 != EVP_EncryptFinal_ex(ctx, (unsigned char*)ciphertext.data() + len, &len)) {
+        EVP_CIPHER_CTX_free(ctx); return QByteArray();
+    }
     ciphertext_len += len;
     EVP_CIPHER_CTX_free(ctx);
 
@@ -139,14 +185,18 @@ QByteArray encrypt(const QByteArray& plainText, const QByteArray& key, const QBy
 }
 
 QByteArray decrypt(const QByteArray& cipherText, const QByteArray& key, const QByteArray& iv) {
-    EVP_CIPHER_CTX *ctx;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     int len;
     int plaintext_len;
     QByteArray plaintext(cipherText.size(), '\0');
 
-    if (!(ctx = EVP_CIPHER_CTX_new())) return QByteArray();
-    if (1 != EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, (const unsigned char*)key.constData(), (const unsigned char*)iv.constData())) return QByteArray();
-    if (1 != EVP_DecryptUpdate(ctx, (unsigned char*)plaintext.data(), &len, (const unsigned char*)cipherText.constData(), cipherText.size())) return QByteArray();
+    if (!ctx) return QByteArray();
+    if (1 != EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, (const unsigned char*)key.constData(), (const unsigned char*)iv.constData())) {
+        EVP_CIPHER_CTX_free(ctx); return QByteArray();
+    }
+    if (1 != EVP_DecryptUpdate(ctx, (unsigned char*)plaintext.data(), &len, (const unsigned char*)cipherText.constData(), cipherText.size())) {
+        EVP_CIPHER_CTX_free(ctx); return QByteArray();
+    }
     plaintext_len = len;
     if (1 != EVP_DecryptFinal_ex(ctx, (unsigned char*)plaintext.data() + len, &len)) {
         EVP_CIPHER_CTX_free(ctx);
@@ -180,18 +230,22 @@ void secureClear(QString& str) {
 // v1.1: Derive key with current (secure) iterations
 QByteArray deriveKey(const QString& password, const QByteArray& salt) {
     QByteArray derivedKey(AES_KEY_SIZE, '\0');
-    PKCS5_PBKDF2_HMAC_SHA1(password.toUtf8().constData(), password.length(),
+    QByteArray passwordUtf8 = password.toUtf8();
+    PKCS5_PBKDF2_HMAC_SHA1(passwordUtf8.constData(), passwordUtf8.length(),
                            (const unsigned char*)salt.constData(), salt.size(),
                            PBKDF2_ITERATIONS, AES_KEY_SIZE, (unsigned char*)derivedKey.data());
+    secureClear(passwordUtf8);
     return derivedKey;
 }
 
 // v1.1: Derive key with old (v1.0) iterations for backward compatibility
 QByteArray deriveKeyV10(const QString& password, const QByteArray& salt) {
     QByteArray derivedKey(AES_KEY_SIZE, '\0');
-    PKCS5_PBKDF2_HMAC_SHA1(password.toUtf8().constData(), password.length(),
+    QByteArray passwordUtf8 = password.toUtf8();
+    PKCS5_PBKDF2_HMAC_SHA1(passwordUtf8.constData(), passwordUtf8.length(),
                            (const unsigned char*)salt.constData(), salt.size(),
                            PBKDF2_ITERATIONS_V10, AES_KEY_SIZE, (unsigned char*)derivedKey.data());
+    secureClear(passwordUtf8);
     return derivedKey;
 }
 
@@ -227,6 +281,176 @@ bool verifyHMAC(const QByteArray& data, const QByteArray& receivedMac, const QBy
         result |= (computedMac[i] ^ receivedMac[i]);
     }
     return result == 0;
+}
+
+// v1.2: TOTP generation (RFC 6238) - HMAC-SHA1 based time-based one-time passwords
+// Based on HOTP (RFC 4226) with time as the counter
+QString generateTOTP(const QString& secret, int period, int digits) {
+    // TOTP secrets are almost always base32-encoded (RFC 6238 / Google Authenticator standard)
+    // Try base32 FIRST, only fall back to raw bytes if base32 fails
+    QByteArray key;
+    QByteArray base32Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    int buffer = 0, bitsLeft = 0;
+    bool base32Success = false;
+    
+    for (QChar c : secret.toUpper()) {
+        if (c == ' ' || c == '=' || c == '\n' || c == '\r') continue;
+        int val = base32Chars.indexOf(c.toLatin1());
+        if (val < 0) {
+            // Not a valid base32 character -- this isn't a base32 secret
+            base32Success = false;
+            break;
+        }
+        base32Success = true;
+        buffer = (buffer << 5) | val;
+        bitsLeft += 5;
+        if (bitsLeft >= 8) {
+            bitsLeft -= 8;
+            key.append((char)((buffer >> bitsLeft) & 0xFF));
+        }
+    }
+    
+    if (!base32Success || key.isEmpty()) {
+        // Not base32 -- try using the raw secret bytes as-is (some apps store hex or raw)
+        key = secret.toUtf8();
+        // Remove any whitespace
+        key = key.trimmed();
+        if (key.isEmpty()) return "Error: Invalid secret";
+    }
+    
+    // Get current time counter
+    quint64 currentTime = QDateTime::currentDateTime().toSecsSinceEpoch();
+    quint64 counter = currentTime / period;
+    
+    // Convert counter to big-endian bytes
+    unsigned char counterBytes[8];
+    for (int i = 7; i >= 0; i--) {
+        counterBytes[i] = counter & 0xFF;
+        counter >>= 8;
+    }
+    
+    // HMAC-SHA1
+    unsigned char mac[EVP_MAX_MD_SIZE];
+    unsigned int macLen;
+    HMAC(EVP_sha1(), key.constData(), key.size(), counterBytes, 8, mac, &macLen);
+    
+    // Dynamic truncation (RFC 4226)
+    int offset = mac[macLen - 1] & 0x0F;
+    int binary = ((mac[offset] & 0x7F) << 24) |
+                 ((mac[offset + 1] & 0xFF) << 16) |
+                 ((mac[offset + 2] & 0xFF) << 8) |
+                 (mac[offset + 3] & 0xFF);
+    
+    int otp = binary % (digits == 6 ? 1000000 : (digits == 7 ? 10000000 : 100000000));
+    
+    // Format with leading zeros
+    return QString("%1").arg(otp, digits, 10, QChar('0'));
+}
+
+// v1.2: Parse otpauth:// URI from QR code
+// Format: otpauth://totp/LABEL?secret=XXX&issuer=YYY&period=30&digits=6
+struct TOTPEntry {
+    QString issuer;
+    QString label;
+    QString secret;
+    int period;
+    int digits;
+};
+
+TOTPEntry parseOtpAuthURI(const QString& uri) {
+    TOTPEntry entry;
+    entry.period = 30;
+    entry.digits = 6;
+    
+    if (!uri.startsWith("otpauth://totp/", Qt::CaseInsensitive)) return entry;
+    
+    // Extract the part after "otpauth://totp/"
+    QString rest = uri.mid(16); // skip "otpauth://totp/"
+    
+    // Split on "?" to get label and parameters
+    int qmarkPos = rest.indexOf('?');
+    QString labelPart = (qmarkPos >= 0) ? rest.left(qmarkPos) : rest;
+    QString paramsPart = (qmarkPos >= 0) ? rest.mid(qmarkPos + 1) : "";
+    
+    // Parse label (URL decoded, may contain issuer:label or just label)
+    QString labelDecoded = QUrl::fromPercentEncoding(labelPart.toUtf8());
+    int colonPos = labelDecoded.indexOf(':');
+    if (colonPos >= 0) {
+        entry.issuer = labelDecoded.left(colonPos).trimmed();
+        entry.label = labelDecoded.mid(colonPos + 1).trimmed();
+    } else {
+        entry.label = labelDecoded.trimmed();
+    }
+    
+    // Parse parameters
+    QStringList params = paramsPart.split('&');
+    for (const QString& param : params) {
+        int eqPos = param.indexOf('=');
+        if (eqPos < 0) continue;
+        QString key = param.left(eqPos).toLower();
+        QString value = QUrl::fromPercentEncoding(param.mid(eqPos + 1).toUtf8());
+        
+        if (key == "secret") entry.secret = value;
+        else if (key == "issuer") entry.issuer = value;
+        else if (key == "period") entry.period = value.toInt();
+        else if (key == "digits") entry.digits = value.toInt();
+    }
+    
+    return entry;
+}
+
+// v1.2: Scan a QR code from an image file using zbar
+QString scanQRCodeFromFile(const QString& filePath) {
+    QImage image(filePath);
+    if (image.isNull()) return "";
+    
+    // Convert to 8-bit grayscale (zbar requires Y800 = 8-bit grayscale, tightly packed)
+    QImage grayImage = image.convertToFormat(QImage::Format_Grayscale8);
+    if (grayImage.isNull()) return "";
+    
+    // zbar needs contiguous grayscale data (Y800 format)
+    // QImage may have padding bytes per line, so we need to handle that
+    int width = grayImage.width();
+    int height = grayImage.height();
+    int bytesPerLine = grayImage.bytesPerLine();
+    
+    // If bytesPerLine == width, data is already tightly packed
+    // If not, we need to copy line by line to create tightly packed data
+    unsigned char *rawData = nullptr;
+    bool allocated = false;
+    
+    if (bytesPerLine == width) {
+        // Data is already contiguous
+        rawData = (unsigned char*)grayImage.bits();
+    } else {
+        // Need to copy to a tightly packed buffer
+        rawData = new unsigned char[width * height];
+        allocated = true;
+        const unsigned char *src = grayImage.bits();
+        for (int y = 0; y < height; y++) {
+            memcpy(rawData + y * width, src + y * bytesPerLine, width);
+        }
+    }
+    
+    zbar::ImageScanner scanner;
+    scanner.set_config(zbar::ZBAR_NONE, zbar::ZBAR_CFG_ENABLE, 1);
+    
+    zbar::Image zbarImage(width, height, "Y800", (void*)rawData, width * height);
+    
+    int result = scanner.scan(zbarImage);
+    QString decodedText = "";
+    
+    if (result > 0) {
+        for (zbar::Image::SymbolIterator it = zbarImage.symbol_begin();
+             it != zbarImage.symbol_end(); ++it) {
+            decodedText = QString::fromStdString(it->get_data());
+            break;
+        }
+    }
+    
+    zbarImage.set_data(NULL, 0);
+    if (allocated) delete[] rawData;
+    return decodedText;
 }
 
 
@@ -337,11 +561,13 @@ private:
             connect(confirmPassEdit, &QLineEdit::returnPressed, this, &LoginDialog::checkPasswordWithRateLimit);
         }
         
-        setStyleSheet("QDialog { background-color: #202020; color: #CCCCCC; }"
-                      "h2 { color: #4CAF50; }"
-                      "QLabel { color: #CCCCCC; }" 
-                      "QLineEdit { background-color: #333333; border: 1px solid #4CAF50; color: #CCCCCC; padding: 5px; }"
-                      "QPushButton { background-color: #4CAF50; color: black; padding: 8px; border-radius: 4px; }");
+        setStyleSheet("QDialog { background-color: #121212; color: #E0E0E0; }"
+                      "h2 { color: #E0E0E0; }"
+                      "QLabel { color: #E0E0E0; background: transparent; }" 
+                      "QLineEdit { background-color: #1E1E1E; border: 1px solid #2C2C2C; border-radius: 6px; color: #E0E0E0; padding: 6px 12px; font-size: 14px; }"
+                      "QLineEdit:focus { border-color: #2962FF; }"
+                      "QPushButton { background-color: #0D47A1; color: white; border: 1px solid #093680; border-radius: 8px; padding: 8px 18px; font-weight: bold; min-width: 90px; min-height: 36px; }"
+                      "QPushButton:hover { background-color: #0A3D8F; }");
     }
 };
 
@@ -563,14 +789,16 @@ class PasswordApp : public QWidget {
 public:
     PasswordApp(const QString& masterKey, bool vaultNeedsMigration = false, QWidget *parent = nullptr) : QWidget(parent) {
         setWindowTitle(APP_NAME + " v" + APP_VERSION);
-        setWindowIcon(QIcon("passmanager_icon.png"));
+        // v1.2: Use new application icon
+        setWindowIcon(QIcon("PassManagerIcon.png"));
         
         // v1.1: Ensure vault directory exists in home folder
         ensureVaultDirectory();
         
         // v1.1: Increased minimum size for high-DPI displays to prevent text cut-off
-        setMinimumSize(980, 680);  // Increased for better layout on HiDPI
-        resize(1100, 750);  // Larger default size for better readability
+        // v1.2: Reduced minimum size for low-resolution displays
+        setMinimumSize(720, 480);  // Works on 1024x768 and smaller VMs
+        resize(960, 640);  // Reasonable default that fits most screens
         
         this->masterKey = masterKey;
         
@@ -598,6 +826,8 @@ public:
     
     void closeEvent(QCloseEvent *event) override {
         saveColumnWidths();
+        saveVaultEncrypted();  // Ensure vault is saved before closing
+        saveTOTPEntries();     // v1.2: Save 2FA entries before closing
         QWidget::closeEvent(event);
     }
 
@@ -611,9 +841,36 @@ private slots:
     void performSearch();
     void highlightCurrentResult(int direction);
     // v1.2: copyToClipboard handled inline in generator
+    // v1.2: TOTP, Security Score, and Backup/Restore methods defined inline below
 
 private:
     QTableWidget *vaultTable;
+    
+    // v1.2: 2FA/TOTP tab
+    QTableWidget *totpTable;
+    QTimer *totpRefreshTimer;
+    QLabel *totpStatusLabel;
+    
+    // v1.2: Security Score tab
+    QLabel *scoreOverallLabel;
+    QProgressBar *scoreOverallBar;
+    QLabel *scoreUniquenessLabel;
+    QProgressBar *scoreUniquenessBar;
+    QLabel *scoreComplexityLabel;
+    QProgressBar *scoreComplexityBar;
+    QLabel *scoreBreakdownLabel;
+    QPushButton *scoreRefreshBtn;
+    
+    // v1.2: 2FA data storage (stored encrypted in vault)
+    // Each entry: issuer|label|secret|period|digits
+    QList<QStringList> totpEntries;
+    
+    // v1.2: 2FA file paths (separate from password vault)
+    QString totpFilename;
+    
+    // v1.2: Backup/restore paths
+    QString backupPasswordsPath;
+    QString backupTOTPPath;
     QSpinBox *charLengthSpin, *wordCountSpin;
     QCheckBox *useUpper, *useNums, *useSpecial;
     QTextEdit *resultField; 
@@ -627,6 +884,7 @@ private:
     QLabel *searchStatusLabel;
     
     QTimer *searchDebounceTimer;  // v1.1: Search debouncing for performance
+    QTimer *autosaveTimer;        // v1.2: Debounced autosave to avoid re-encrypting on every edit
     
     QList<int> searchResultsRows;
     int currentResultIndex = -1;
@@ -711,6 +969,12 @@ private:
         
         QByteArray derivedKey = deriveKey(password, salt);
         QByteArray encryptedData = encrypt(plainTextData, derivedKey, iv);
+        if (encryptedData.isEmpty()) {
+            QMessageBox::critical(this, "Migration Failed", "Encryption failed during migration.");
+            secureClear(derivedKey);
+            secureClear(plainTextData);
+            return;
+        }
         QByteArray mac = generateHMAC(encryptedData, derivedKey);
         
         // Save as new v1.1 vault in user's PassManager folder
@@ -770,9 +1034,26 @@ private:
                 }
             }
         }
+        
+        // v1.2: Copy pre-loaded multi-language word lists from system directory
+        // English is the only one checked by default; others are available but unchecked
+        QDir systemWordlistDir("/usr/share/passmanager/wordlists/");
+        if (systemWordlistDir.exists()) {
+            QStringList filters;
+            filters << "*.txt";
+            systemWordlistDir.setNameFilters(filters);
+            QStringList files = systemWordlistDir.entryList();
+            for (const QString &fileName : files) {
+                QString userPath = USER_WORDLISTS_DIR + fileName;
+                if (!QFile::exists(userPath)) {
+                    QFile::copy("/usr/share/passmanager/wordlists/" + fileName, userPath);
+                }
+            }
+        }
     }
     
-    // v1.1: Load all word lists from the wordlists directory
+    // v1.2: Load all word lists from the user wordlists directory only
+    // Multi-language lists are copied from system dir to user dir on first run
     void loadAllWordLists() {
         wordLists.clear();
         dictionary.clear();
@@ -788,21 +1069,6 @@ private:
             for (const QString &fileName : files) {
                 QString filePath = USER_WORDLISTS_DIR + fileName;
                 loadWordListFromFile(filePath, fileName);
-            }
-        }
-        
-        // Also load from system directory (read-only)
-        QDir systemDir("/usr/share/passmanager/wordlists/");
-        if (systemDir.exists()) {
-            QStringList filters;
-            filters << "*.txt";
-            systemDir.setNameFilters(filters);
-            QStringList files = systemDir.entryList();
-            
-            for (const QString &fileName : files) {
-                QString listName = "system_" + fileName;
-                QString filePath = "/usr/share/passmanager/wordlists/" + fileName;
-                loadWordListFromFile(filePath, listName);
             }
         }
         
@@ -1136,6 +1402,8 @@ private:
     QWidget* createVaultPage() {
         QWidget *vaultPage = new QWidget();
         QVBoxLayout *mainLayout = new QVBoxLayout(vaultPage);
+        mainLayout->setSpacing(6);
+        mainLayout->setContentsMargins(8, 8, 8, 8);
         
         QLabel *vaultLabel = new QLabel("<h2>Vault Management</h2>");
         
@@ -1145,7 +1413,7 @@ private:
         searchNextBtn = new QPushButton("Next ↓");
         searchPrevBtn = new QPushButton("Prev ↑");
         searchStatusLabel = new QLabel("Ready");
-        searchStatusLabel->setStyleSheet("QLabel { color: #81C784; font-size: 10pt; padding-left: 10px; }");
+        searchStatusLabel->setStyleSheet("QLabel { color: #A0A0A0; font-size: 10pt; padding-left: 10px; background: transparent; }");
 
         searchLayout->addWidget(searchField);
         searchLayout->addWidget(searchPrevBtn);
@@ -1153,7 +1421,7 @@ private:
         searchLayout->addWidget(searchStatusLabel);
 
         saveStatusLabel = new QLabel("Vault status: Not yet saved since launch.");
-        saveStatusLabel->setStyleSheet("QLabel { color: #81C784; font-size: 10pt; padding-bottom: 5px; }");
+        saveStatusLabel->setStyleSheet("QLabel { color: #A0A0A0; font-size: 10pt; padding-bottom: 5px; background: transparent; }");
         
         vaultTable = new QTableWidget(0, 5);
         vaultTable->setHorizontalHeaderLabels({"Website", "URL", "User/Email", "Password", "Notes"});
@@ -1161,8 +1429,13 @@ private:
         vaultTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
         vaultTable->setSelectionBehavior(QAbstractItemView::SelectRows);
         
-        connect(vaultTable, &QTableWidget::itemChanged, this, &PasswordApp::saveVault); 
-        // v1.2: Add search debouncing for performance
+        // v1.2: Debounced autosave - avoids re-encrypting (600k PBKDF2) on every keystroke
+        autosaveTimer = new QTimer(this);
+        autosaveTimer->setSingleShot(true);
+        autosaveTimer->setInterval(2000);  // 2 second debounce
+        connect(autosaveTimer, &QTimer::timeout, this, &PasswordApp::saveVault);
+        connect(vaultTable, &QTableWidget::itemChanged, [this]() { autosaveTimer->start(); });
+        // v1.1: Search debouncing for performance
         searchDebounceTimer = new QTimer(this);
         searchDebounceTimer->setSingleShot(true);
         searchDebounceTimer->setInterval(200);  // 200ms delay
@@ -1182,8 +1455,10 @@ private:
         vaultActionLayout->addWidget(changeMasterPassBtn);
 
         connect(addRowBtn, &QPushButton::clicked, [=]() {
+            vaultTable->blockSignals(true);
             vaultTable->insertRow(vaultTable->rowCount());
             for(int i=0; i<5; ++i) vaultTable->setItem(vaultTable->rowCount()-1, i, new QTableWidgetItem(""));
+            vaultTable->blockSignals(false);
             saveVault(); 
         });
         connect(deleteRowBtn, &QPushButton::clicked, this, &PasswordApp::deleteSelectedRows); 
@@ -1197,10 +1472,32 @@ private:
         fileActionLayout->addWidget(saveBtn);
         fileActionLayout->addWidget(exportBtn);
         fileActionLayout->addWidget(importBtn);
+        
+        // v1.2: Backup/Restore buttons for separate password and 2FA backups
+        QHBoxLayout *backupLayout = new QHBoxLayout();
+        QPushButton *backupPasswordsBtn = new QPushButton("Backup Passwords");
+        QPushButton *restorePasswordsBtn = new QPushButton("Restore Passwords");
+        QPushButton *backupTOTPBtn = new QPushButton("Backup 2FA Tokens");
+        QPushButton *restoreTOTPBtn = new QPushButton("Restore 2FA Tokens");
+        backupPasswordsBtn->setToolTip("Export passwords as unencrypted CSV (for syncing with other apps)");
+        restorePasswordsBtn->setToolTip("Import passwords from a previously exported CSV backup");
+        backupTOTPBtn->setToolTip("Export 2FA tokens as unencrypted JSON (for syncing with other 2FA apps)");
+        restoreTOTPBtn->setToolTip("Import 2FA tokens from a previously exported JSON backup");
+        
+        backupLayout->addWidget(backupPasswordsBtn);
+        backupLayout->addWidget(restorePasswordsBtn);
+        backupLayout->addWidget(backupTOTPBtn);
+        backupLayout->addWidget(restoreTOTPBtn);
 
         connect(saveBtn, &QPushButton::clicked, this, &PasswordApp::saveVault); 
         connect(exportBtn, &QPushButton::clicked, this, &PasswordApp::exportToCSV);
         connect(importBtn, &QPushButton::clicked, this, &PasswordApp::importFromCSV);
+        
+        // v1.2: Connect backup/restore buttons
+        connect(backupPasswordsBtn, &QPushButton::clicked, this, &PasswordApp::exportPasswordsBackup);
+        connect(restorePasswordsBtn, &QPushButton::clicked, this, &PasswordApp::importPasswordsBackup);
+        connect(backupTOTPBtn, &QPushButton::clicked, this, &PasswordApp::exportTOTPBackup);
+        connect(restoreTOTPBtn, &QPushButton::clicked, this, &PasswordApp::importTOTPBackup);
         
         mainLayout->addWidget(vaultLabel);
         mainLayout->addLayout(searchLayout); 
@@ -1208,6 +1505,7 @@ private:
         mainLayout->addLayout(vaultActionLayout); 
         mainLayout->addWidget(vaultTable);
         mainLayout->addLayout(fileActionLayout); 
+        mainLayout->addLayout(backupLayout);  // v1.2: Backup/restore buttons
         
         return vaultPage;
     }
@@ -1236,13 +1534,13 @@ private:
         resultField->setPlaceholderText("Generated Result Appears Here...");
         resultField->setReadOnly(true);
         resultField->setMaximumHeight(100); 
-        resultField->setStyleSheet("QTextEdit { background-color: #333333; border: 1px solid #4CAF50; padding: 10px; color: #CCCCCC; font-size: 16px; font-family: 'Monospace'; }");
+        resultField->setStyleSheet("QTextEdit { background-color: #1E1E1E; border: 1px solid #2C2C2C; border-radius: 6px; padding: 10px; color: #E0E0E0; font-size: 16px; font-family: 'Monospace'; }");
         
         // v1.2: Add copy button with auto-clear
         QHBoxLayout *resultLayout = new QHBoxLayout();
         QPushButton *copyBtn = new QPushButton("📋 Copy (auto-clears in 30s)");
         QLabel *copyStatusLabel = new QLabel("");
-        copyStatusLabel->setStyleSheet("QLabel { color: #81C784; font-size: 10pt; }");
+        copyStatusLabel->setStyleSheet("QLabel { color: #A0A0A0; font-size: 10pt; background: transparent; }");
         resultLayout->addWidget(resultField);
         QVBoxLayout *resultBtnLayout = new QVBoxLayout();
         resultBtnLayout->addWidget(copyBtn);
@@ -1275,15 +1573,15 @@ private:
         QVBoxLayout *charLayout = new QVBoxLayout(charGenWidget);
         QHBoxLayout *charControlsLayout = new QHBoxLayout();
         
-        // v1.2: Minimum 12 characters for security (was 4)
+        // v1.2: Minimum 8 characters (allows shorter passwords if user chooses), default 12
         charLengthSpin = new QSpinBox();
-        charLengthSpin->setRange(12, 45); 
+        charLengthSpin->setRange(8, 45); 
         charLengthSpin->setValue(16);
-        charLengthSpin->setToolTip("Password length (12-45 characters) - minimum 12 for security");
+        charLengthSpin->setToolTip("Password length (8-45 characters)");
         
         // v1.2: Add entropy display for generated passwords
         QLabel *entropyLabel = new QLabel("Entropy: ~0 bits");
-        entropyLabel->setStyleSheet("QLabel { color: #81C784; font-size: 10pt; }");
+        entropyLabel->setStyleSheet("QLabel { color: #A0A0A0; font-size: 10pt; background: transparent; }");
         
         useUpper = new QCheckBox("Uppercase");
         useNums = new QCheckBox("Numbers");
@@ -1294,7 +1592,7 @@ private:
         
         // v1.1: Length display label
         charLengthLabel = new QLabel(QString("Length: %1 / 45").arg(charLengthSpin->value()));
-        charLengthLabel->setStyleSheet("QLabel { color: #81C784; font-weight: bold; }");
+        charLengthLabel->setStyleSheet("QLabel { color: #A0A0A0; font-weight: bold; background: transparent; }");
         
         connect(charLengthSpin, QOverload<int>::of(&QSpinBox::valueChanged), [=](int value) {
             charLengthLabel->setText(QString("Length: %1 / 45").arg(value));
@@ -1330,11 +1628,11 @@ private:
         // Word count control
         QHBoxLayout *wordControlsLayout = new QHBoxLayout();
         wordCountSpin = new QSpinBox();
-        wordCountSpin->setRange(4, 35); 
+        wordCountSpin->setRange(3, 35); 
         wordCountSpin->setValue(6);
-        wordCountSpin->setToolTip("Number of words in the passphrase (4-35)");
+        wordCountSpin->setToolTip("Number of words in the passphrase (3-35)");
         
-        wordControlsLayout->addWidget(new QLabel("Words (4-35):"));
+        wordControlsLayout->addWidget(new QLabel("Words (3-35):"));
         wordControlsLayout->addWidget(wordCountSpin);
         wordControlsLayout->addStretch();
         wordLayout->addLayout(wordControlsLayout);
@@ -1371,7 +1669,7 @@ private:
         wordListSelector->setToolTip("Check one or more word lists to use for passphrase generation");
         
         wordListCountLabel = new QLabel("Selected: 0 list(s) | 0 total words");
-        wordListCountLabel->setStyleSheet("QLabel { color: #81C784; font-size: 10pt; }");
+        wordListCountLabel->setStyleSheet("QLabel { color: #A0A0A0; font-size: 10pt; background: transparent; }");
         
         wordListLayout->addLayout(wordListButtonsLayout);
         wordListLayout->addWidget(wordListSelector);
@@ -1465,9 +1763,33 @@ private:
     
     QWidget* createAboutPage() {
         QWidget *aboutPage = new QWidget();
-        QVBoxLayout *layout = new QVBoxLayout(aboutPage);
+        
+        // v1.2: Wrap in scroll area for low-resolution displays
+        QScrollArea *scrollArea = new QScrollArea();
+        scrollArea->setWidgetResizable(true);
+        scrollArea->setFrameShape(QFrame::NoFrame);
+        
+        QWidget *contentWidget = new QWidget();
+        QVBoxLayout *layout = new QVBoxLayout(contentWidget);
+        layout->setSpacing(8);
+        layout->setContentsMargins(12, 12, 12, 12);
+        
+        // v1.2: App icon at the top of the About page
+        QLabel *iconLabel = new QLabel();
+        QPixmap iconPixmap("PassManagerIcon.png");
+        if (iconPixmap.isNull()) {
+            // Try system path
+            iconPixmap.load("/usr/share/icons/hicolor/512x512/apps/passmanager.png");
+        }
+        if (!iconPixmap.isNull()) {
+            iconPixmap = iconPixmap.scaled(128, 128, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            iconLabel->setPixmap(iconPixmap);
+        }
+        iconLabel->setAlignment(Qt::AlignCenter);
+        layout->addWidget(iconLabel);
         
         QLabel *title = new QLabel(QString("<h2>%1 v%2</h2>").arg(APP_NAME).arg(APP_VERSION));
+        title->setAlignment(Qt::AlignCenter);
         layout->addWidget(title);
         
         QLabel *descriptionLabel = new QLabel(QString("<i>%1</i>").arg(APP_DESCRIPTION));
@@ -1475,11 +1797,25 @@ private:
         layout->addWidget(descriptionLabel);
         layout->addSpacing(10);
         
-        // v1.1: Security & Changelog
-        QLabel *changelogHeader = new QLabel("<h3>What's New in v1.1</h3>");
+        // v1.2: Updated changelog
+        QLabel *changelogHeader = new QLabel("<h3>What's New in v1.2</h3>");
         layout->addWidget(changelogHeader);
         
         QString changelog = QString(
+            "<ul>"
+            "<li><b>CRITICAL FIX: Debounced autosave</b> - No more freezing on every keystroke!</li>"
+            "<li><b>CRITICAL FIX: Transactional vault writes</b> - Prevents corruption on crash</li>"
+            "<li><b>CRITICAL FIX: Password change verification</b> - Now correctly parses v1.1 format</li>"
+            "<li><b>SECURITY: Fixed memory leaks</b> in encrypt/decrypt error paths</li>"
+            "<li><b>SECURITY: Proper UTF-8 handling</b> in key derivation for non-ASCII passwords</li>"
+            "<li><b>SECURITY: Secure memory clearing</b> after vault load and password change</li>"
+            "<li><b>SECURITY: CSV import</b> now handles quoted fields with embedded commas</li>"
+            "<li><b>UI: Autobahn Defender theme</b> - Consistent dark blue branding</li>"
+            "<li><b>NEW: 2FA Token Manager</b> - TOTP code generation with manual entry and QR image scanning</li>"
+            "<li><b>NEW: Security Score</b> - Analyzes vault for uniqueness, complexity, and brute-force resistance</li>"
+            "<li><b>NEW: Separate Backup/Restore</b> - Passwords (CSV) and 2FA tokens (JSON) as separate files</li>"
+            "</ul>"
+            "<h3>What's New in v1.1</h3>"
             "<ul>"
             "<li><b>SECURITY: PBKDF2 600,000 iterations</b> (OWASP 2023 standard)</li>"
             "<li><b>SECURITY: 16-byte salt</b> - Increased from 8 bytes</li>"
@@ -1507,8 +1843,8 @@ private:
         layout->addSpacing(20);
 
         QString appInfo = QString("<b>Developer:</b> %1<br>"
-                                  "<b>Contact:</b> <a style=\"color: #4CAF50;\" href=\"mailto:%2\">%2</a><br>"
-                                  "<b>Repository:</b> <a style=\"color: #4CAF50;\" href=\"https://codeberg.org/donavinschlosser/PassManager\">Codeberg</a>")
+                                  "<b>Contact:</b> <a style=\"color: #2962FF;\" href=\"mailto:%2\">%2</a><br>"
+                                  "<b>Repository:</b> <a style=\"color: #2962FF;\" href=\"https://codeberg.org/donavinschlosser/PassManager\">Codeberg</a>")
                                   .arg(DEVELOPER_NAME, DEVELOPER_EMAIL);
 
         QLabel *appInfoLabel = new QLabel(appInfo);
@@ -1549,9 +1885,9 @@ private:
         
         QPushButton *migrateBtn = new QPushButton("Select Old Vault to Migrate...");
         migrateBtn->setStyleSheet(
-            "QPushButton { background-color: #2196F3; color: white; padding: 8px 16px; "
-            "border-radius: 4px; font-weight: bold; }"
-            "QPushButton:hover { background-color: #1976D2; }"
+            "QPushButton { background-color: #0D47A1; color: white; padding: 8px 18px; "
+            "border: 1px solid #093680; border-radius: 8px; font-weight: bold; min-height: 36px; }"
+            "QPushButton:hover { background-color: #0A3D8F; }"
         );
         layout->addWidget(migrateBtn);
         
@@ -1592,6 +1928,12 @@ private:
 
         layout->addStretch();
         
+        // v1.2: Set content in scroll area, then add scroll area to the page
+        scrollArea->setWidget(contentWidget);
+        QVBoxLayout *pageLayout = new QVBoxLayout(aboutPage);
+        pageLayout->setContentsMargins(0, 0, 0, 0);
+        pageLayout->addWidget(scrollArea);
+        
         return aboutPage;
     }
 
@@ -1602,6 +1944,8 @@ private:
         
         mainTabs->addTab(createVaultPage(), "Vault Logins");
         mainTabs->addTab(createGeneratorPage(), "Password Generator");
+        mainTabs->addTab(createTOTPPage(), "2FA Tokens");
+        mainTabs->addTab(createSecurityScorePage(), "Security Score");
         mainTabs->addTab(createAboutPage(), "About");
         
         mainLayout->addWidget(mainTabs);
@@ -1617,6 +1961,7 @@ private:
         
         this->masterKey = newPass;
         saveVaultEncrypted(plainTextData);
+        secureClear(plainTextData);
 
         QMessageBox::information(this, "Success", "Master Password successfully changed! The entire vault was re-encrypted.");
     }
@@ -1695,6 +2040,7 @@ private:
         if (!ok) return;
         
         vaultTable->setSortingEnabled(false); 
+        vaultTable->blockSignals(true);
         vaultTable->setRowCount(0); 
         
         for (int i = 0; i < rowCount; ++i) {
@@ -1713,6 +2059,9 @@ private:
         }
         
         vaultTable->setSortingEnabled(true);
+        vaultTable->blockSignals(false);
+        
+        secureClear(plainTextData);
     }
 
     void promptChangeMasterPassword() {
@@ -1735,29 +2084,36 @@ private:
         }
         
         // Test decryption with current password
-        QFile file(VAULT_FILENAME);
-        if (file.open(QIODevice::ReadOnly)) {
-            QByteArray salt = file.read(AES_SALT_SIZE);
-            QByteArray iv = file.read(AES_IV_SIZE);
-            QByteArray mac = file.read(AES_MAC_SIZE);
-            QByteArray encryptedData = file.readAll();
-            file.close();
-            
-            // Handle old format
-            if (encryptedData.isEmpty()) {
-                encryptedData = mac;
-                mac.clear();
+        QFile verifyFile(VAULT_FILENAME);
+        if (verifyFile.open(QIODevice::ReadOnly)) {
+            QByteArray verifyFullData = verifyFile.readAll();
+            verifyFile.close();
+
+            QByteArray verifySalt, verifyIv, verifyEncData;
+            if (verifyFullData.size() >= 6 && verifyFullData.left(4) == VAULT_MAGIC) {
+                // v1.1 format: Magic(4) + Version(2) + Salt(16) + IV(16) + HMAC(32) + Encrypted
+                verifySalt = verifyFullData.mid(6, AES_SALT_SIZE);
+                verifyIv = verifyFullData.mid(6 + AES_SALT_SIZE, AES_IV_SIZE);
+                verifyEncData = verifyFullData.mid(6 + AES_SALT_SIZE + AES_IV_SIZE + AES_MAC_SIZE);
+            } else {
+                // Legacy format: Salt + IV + Encrypted
+                verifySalt = verifyFullData.left(AES_SALT_SIZE);
+                verifyIv = verifyFullData.mid(AES_SALT_SIZE, AES_IV_SIZE);
+                verifyEncData = verifyFullData.mid(AES_SALT_SIZE + AES_IV_SIZE);
             }
-            
-            QByteArray derivedKey = deriveKey(currentPass, salt);
-            QByteArray plainText = decrypt(encryptedData, derivedKey, iv);
-            
-            if (plainText.isEmpty()) {
-                QMessageBox::critical(this, "Error", "Incorrect current password. Password change cancelled.");
-                secureClear(derivedKey);
-                return;
+
+            if (!verifySalt.isEmpty() && !verifyIv.isEmpty() && !verifyEncData.isEmpty()) {
+                QByteArray verifyDerivedKey = deriveKey(currentPass, verifySalt);
+                QByteArray verifyPlainText = decrypt(verifyEncData, verifyDerivedKey, verifyIv);
+
+                if (verifyPlainText.isEmpty()) {
+                    QMessageBox::critical(this, "Error", "Incorrect current password. Password change cancelled.");
+                    secureClear(verifyDerivedKey);
+                    return;
+                }
+                secureClear(verifyDerivedKey);
+                secureClear(verifyPlainText);
             }
-            secureClear(derivedKey);
         }
         
         // Step 2: Get new password
@@ -1846,8 +2202,28 @@ private:
         }
     }
     
+    // v1.2: Parse a single CSV line respecting quoted fields (handles commas inside quotes)
+    QStringList parseCSVLine(const QString &line) const {
+        QStringList fields;
+        QString field;
+        bool inQuotes = false;
+        for (int i = 0; i < line.size(); ++i) {
+            QChar c = line[i];
+            if (c == '"') {
+                inQuotes = !inQuotes;
+            } else if (c == ',' && !inQuotes) {
+                fields << field.trimmed();
+                field.clear();
+            } else {
+                field += c;
+            }
+        }
+        fields << field.trimmed();
+        return fields;
+    }
+
     void importFromCSV() {
-        QString fileName = QFileDialog::getOpenFileName(this, "Import CSV File", QDir::homePath(), "CSV Files (*.csv)");
+        QString fileName = QFileDialog::getOpenFileName(this, "Import CSV File", QDir::homePath(), "CSV Files (*.csv *.CSV);;All Files (*)");
         if (fileName.isEmpty()) return;
 
         QFile file(fileName);
@@ -1862,10 +2238,11 @@ private:
         if (!in.atEnd()) in.readLine(); // Skip header
         
         vaultTable->setSortingEnabled(false);
+        vaultTable->blockSignals(true);
 
         while (!in.atEnd()) {
             QString line = in.readLine();
-            QStringList fields = line.split(',');
+            QStringList fields = parseCSVLine(line);
 
             if (fields.size() >= 5) {
                 int row = vaultTable->rowCount();
@@ -1875,7 +2252,10 @@ private:
                 vaultTable->setItem(row, 1, new QTableWidgetItem(fields[1].trimmed()));
                 vaultTable->setItem(row, 2, new QTableWidgetItem(fields[2].trimmed()));
                 vaultTable->setItem(row, 3, new QTableWidgetItem(fields[3].trimmed()));
-                vaultTable->setItem(row, 4, new QTableWidgetItem(fields[4].trimmed()));
+                // Rejoin remaining fields as notes if CSV has extra commas
+                QString notes = fields[4];
+                for (int f = 5; f < fields.size(); ++f) notes += "," + fields[f];
+                vaultTable->setItem(row, 4, new QTableWidgetItem(notes.trimmed()));
 
                 rowsAdded++;
             }
@@ -1883,6 +2263,7 @@ private:
         file.close();
         
         vaultTable->setSortingEnabled(true);
+        vaultTable->blockSignals(false);
         
         QMessageBox::information(this, "Import Complete", QString("%1 logins successfully imported from CSV. Vault auto-saved.").arg(rowsAdded));
         saveVault(); 
@@ -1903,12 +2284,17 @@ private:
         
         if (reply != QMessageBox::Yes) return;
         
-        QString fileName = QFileDialog::getSaveFileName(this, "Export CSV", "", "CSV Files (*.csv)");
+        // v1.2: Force .csv extension in the default filename
+        QString fileName = QFileDialog::getSaveFileName(this, "Export CSV", "Passwords.csv", "CSV Files (*.csv)");
         if (fileName.isEmpty()) return;
+        
+        // Ensure the filename ends with .csv
+        if (!fileName.endsWith(".csv", Qt::CaseInsensitive)) {
+            fileName += ".csv";
+        }
 
         QFile file(fileName);
         if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            // v1.2: Set restrictive file permissions (owner read/write only)
             file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
             
             QTextStream out(&file);
@@ -1919,7 +2305,13 @@ private:
                 QStringList fields;
                 for(int j=0; j<5; ++j) {
                     QTableWidgetItem *item = vaultTable->item(i, j);
-                    fields << (item ? item->text() : "");
+                    QString text = item ? item->text() : "";
+                    // Quote fields containing commas or quotes
+                    if (text.contains(',') || text.contains('"')) {
+                        text.replace('"', "\"\"");
+                        text = "\"" + text + "\"";
+                    }
+                    fields << text;
                 }
                 out << fields.join(",") << "\n";
             }
@@ -1961,10 +2353,21 @@ private:
 
         QByteArray encryptedData = encrypt(vaultData, derivedKey, iv);
         
+        // v1.2: Check for encryption failure
+        if (encryptedData.isEmpty()) {
+            QMessageBox::critical(this, "Error", "Encryption failed. Vault was NOT saved.");
+            secureClear(derivedKey);
+            secureClear(vaultData);
+            return;
+        }
+        
         // v1.1: Generate HMAC for integrity
         QByteArray mac = generateHMAC(encryptedData, derivedKey);
         
-        QFile file(VAULT_FILENAME);
+        // v1.2: Transactional write - write to .tmp then rename to prevent corruption
+        QString vaultPath = VAULT_FILENAME;
+        QString tmpPath = vaultPath + ".tmp";
+        QFile file(tmpPath);
         if (file.open(QIODevice::WriteOnly)) {
             // v1.1: Set restrictive file permissions
             file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
@@ -1982,9 +2385,18 @@ private:
             file.write(encryptedData);
             file.close();
             
+            // v1.2: Atomic rename to prevent vault corruption
+            QFile::remove(vaultPath);
+            if (!QFile::rename(tmpPath, vaultPath)) {
+                QMessageBox::critical(this, "Error", "Could not save vault file.");
+                QFile::remove(tmpPath);
+                secureClear(derivedKey);
+                secureClear(vaultData);
+                return;
+            }
+            
             // v1.2: Clear sensitive data from memory
-            QByteArray keyToClear = derivedKey;
-            secureClear(keyToClear);
+            secureClear(derivedKey);
             secureClear(vaultData);
             
             QDateTime now = QDateTime::currentDateTime();
@@ -1995,24 +2407,1234 @@ private:
         }
     }
 
+private slots:
+    // v1.2: ===== TOTP / 2FA PAGE =====
+    QWidget* createTOTPPage() {
+        QWidget *totpPage = new QWidget();
+        QVBoxLayout *mainLayout = new QVBoxLayout(totpPage);
+        mainLayout->setSpacing(10);
+        mainLayout->setContentsMargins(12, 12, 12, 12);
+        
+        QLabel *headerLabel = new QLabel("<h2>2FA Token Manager</h2>");
+        mainLayout->addWidget(headerLabel);
+        
+        QLabel *descLabel = new QLabel("Store and generate time-based one-time passwords (TOTP). "
+                                       "Add entries manually or by scanning a QR code image from a file.");
+        descLabel->setWordWrap(true);
+        descLabel->setStyleSheet("QLabel { color: #A0A0A0; font-size: 11pt; background: transparent; }");
+        mainLayout->addWidget(descLabel);
+        
+        // Button row
+        QHBoxLayout *btnLayout = new QHBoxLayout();
+        QPushButton *addManualBtn = new QPushButton("+ Add Manually");
+        QPushButton *addQRBtn = new QPushButton("Scan QR from Image");
+        QPushButton *deleteBtn = new QPushButton("- Delete Selected");
+        addManualBtn->setToolTip("Add a 2FA entry by typing the secret key manually");
+        addQRBtn->setToolTip("Open a QR code image file to scan the otpauth:// URI");
+        
+        btnLayout->addWidget(addManualBtn);
+        btnLayout->addWidget(addQRBtn);
+        btnLayout->addWidget(deleteBtn);
+        btnLayout->addStretch();
+        mainLayout->addLayout(btnLayout);
+        
+        // TOTP table: Issuer | Label | Current Code | Period | Countdown
+        totpTable = new QTableWidget(0, 5);
+        totpTable->setHorizontalHeaderLabels({"Issuer", "Label", "Current Code", "Period", "Time Left"});
+        totpTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        totpTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+        totpTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        totpTable->setColumnWidth(2, 150); // Code column wider
+        mainLayout->addWidget(totpTable);
+        
+        // Status label
+        totpStatusLabel = new QLabel("Codes refresh automatically every second.");
+        totpStatusLabel->setStyleSheet("QLabel { color: #A0A0A0; font-size: 10pt; background: transparent; }");
+        mainLayout->addWidget(totpStatusLabel);
+        
+        // Connect buttons
+        connect(addManualBtn, &QPushButton::clicked, this, &PasswordApp::addTOTPEntry);
+        connect(addQRBtn, &QPushButton::clicked, this, &PasswordApp::addTOTPFromQR);
+        connect(deleteBtn, &QPushButton::clicked, this, &PasswordApp::deleteTOTPEntry);
+        
+        // Double-click to copy code
+        connect(totpTable, &QTableWidget::cellDoubleClicked, this, &PasswordApp::copyTOTPCode);
+        
+        // Auto-refresh timer (every 1 second)
+        totpRefreshTimer = new QTimer(this);
+        totpRefreshTimer->setInterval(1000);
+        connect(totpRefreshTimer, &QTimer::timeout, this, &PasswordApp::refreshTOTPCodes);
+        totpRefreshTimer->start();
+        
+        // Load TOTP entries from encrypted storage
+        totpFilename = VAULT_DIR + "/totp.dat";
+        loadTOTPEntries();
+        refreshTOTPCodes();
+        
+        return totpPage;
+    }
+    
+    // v1.2: Add TOTP entry manually via dialog
+    void addTOTPEntry() {
+        QDialog dialog(this);
+        dialog.setWindowTitle("Add 2FA Entry");
+        dialog.setMinimumWidth(400);
+        QFormLayout *form = new QFormLayout(&dialog);
+        
+        QLineEdit *issuerEdit = new QLineEdit();
+        QLineEdit *labelEdit = new QLineEdit();
+        QLineEdit *secretEdit = new QLineEdit();
+        secretEdit->setPlaceholderText("Base32 secret (e.g., JBSWY3DPEHPK3PXP)");
+        QSpinBox *periodSpin = new QSpinBox();
+        periodSpin->setRange(10, 120);
+        periodSpin->setValue(30);
+        QSpinBox *digitsSpin = new QSpinBox();
+        digitsSpin->setRange(6, 8);
+        digitsSpin->setValue(6);
+        
+        form->addRow("Issuer:", issuerEdit);
+        form->addRow("Label:", labelEdit);
+        form->addRow("Secret Key:", secretEdit);
+        form->addRow("Period (sec):", periodSpin);
+        form->addRow("Digits:", digitsSpin);
+        
+        QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        form->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        
+        if (dialog.exec() == QDialog::Accepted) {
+            QString issuer = issuerEdit->text().trimmed();
+            QString label = labelEdit->text().trimmed();
+            QString secret = secretEdit->text().trimmed().replace(" ", "");
+            int period = periodSpin->value();
+            int digits = digitsSpin->value();
+            
+            if (secret.isEmpty()) {
+                QMessageBox::critical(this, "Error", "Secret key cannot be empty.");
+                return;
+            }
+            
+            QStringList entry;
+            entry << issuer << label << secret << QString::number(period) << QString::number(digits);
+            totpEntries.append(entry);
+            
+            // Save encrypted
+            saveTOTPEntries();
+            refreshTOTPCodes();
+            
+            QMessageBox::information(this, "Success", "2FA entry added successfully!");
+        }
+    }
+    
+    // v1.2: Add TOTP entry from QR code image file
+    void addTOTPFromQR() {
+        QString filePath = QFileDialog::getOpenFileName(this, "Select QR Code Image",
+                                                        QDir::homePath(),
+                                                        "Images (*.png *.jpg *.jpeg *.bmp *.gif *.tiff)");
+        if (filePath.isEmpty()) return;
+        
+        QString decoded = scanQRCodeFromFile(filePath);
+        
+        if (decoded.isEmpty()) {
+            QMessageBox::critical(this, "Scan Failed", 
+                "No QR code found in the selected image.\n"
+                "Please ensure the image contains a valid QR code.");
+            return;
+        }
+        
+        // Check if it's an otpauth:// URI
+        if (!decoded.startsWith("otpauth://totp/", Qt::CaseInsensitive)) {
+            // Maybe it's just a raw secret key
+            QMessageBox::StandardButton reply = QMessageBox::question(this,
+                "Not a TOTP QR Code",
+                "The QR code does not contain an otpauth:// URI.\n\n"
+                "Decoded text:\n" + decoded.left(200) + "\n\n"
+                "Use this as a raw secret key?",
+                QMessageBox::Yes | QMessageBox::No);
+            if (reply != QMessageBox::Yes) return;
+            
+            // Use as raw secret
+            QDialog dialog(this);
+            dialog.setWindowTitle("Add 2FA Entry from Secret");
+            dialog.setMinimumWidth(400);
+            QFormLayout *form = new QFormLayout(&dialog);
+            
+            QLineEdit *issuerEdit = new QLineEdit();
+            QLineEdit *labelEdit = new QLineEdit();
+            QLineEdit *secretEdit = new QLineEdit(decoded.trimmed());
+            secretEdit->setReadOnly(true);
+            QSpinBox *periodSpin = new QSpinBox();
+            periodSpin->setRange(10, 120);
+            periodSpin->setValue(30);
+            QSpinBox *digitsSpin = new QSpinBox();
+            digitsSpin->setRange(6, 8);
+            digitsSpin->setValue(6);
+            
+            form->addRow("Issuer:", issuerEdit);
+            form->addRow("Label:", labelEdit);
+            form->addRow("Secret Key:", secretEdit);
+            form->addRow("Period (sec):", periodSpin);
+            form->addRow("Digits:", digitsSpin);
+            
+            QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+            form->addRow(buttons);
+            connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+            connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+            
+            if (dialog.exec() == QDialog::Accepted) {
+                QStringList entry;
+                entry << issuerEdit->text().trimmed() << labelEdit->text().trimmed()
+                      << decoded.trimmed() << QString::number(periodSpin->value())
+                      << QString::number(digitsSpin->value());
+                totpEntries.append(entry);
+                saveTOTPEntries();
+                refreshTOTPCodes();
+                QMessageBox::information(this, "Success", "2FA entry added from QR code!");
+            }
+            return;
+        }
+        
+        // Parse the otpauth:// URI
+        TOTPEntry parsed = parseOtpAuthURI(decoded);
+        
+        if (parsed.secret.isEmpty()) {
+            QMessageBox::critical(this, "Parse Error", 
+                "Could not extract secret from QR code URI.\n\nDecoded: " + decoded.left(300));
+            return;
+        }
+        
+        // Show confirmation dialog with parsed data
+        QDialog dialog(this);
+        dialog.setWindowTitle("Confirm 2FA Entry from QR Code");
+        dialog.setMinimumWidth(400);
+        QFormLayout *form = new QFormLayout(&dialog);
+        
+        QLineEdit *issuerEdit = new QLineEdit(parsed.issuer);
+        QLineEdit *labelEdit = new QLineEdit(parsed.label);
+        QLineEdit *secretEdit = new QLineEdit(parsed.secret);
+        secretEdit->setReadOnly(true);
+        QSpinBox *periodSpin = new QSpinBox();
+        periodSpin->setRange(10, 120);
+        periodSpin->setValue(parsed.period);
+        QSpinBox *digitsSpin = new QSpinBox();
+        digitsSpin->setRange(6, 8);
+        digitsSpin->setValue(parsed.digits);
+        
+        form->addRow("Issuer:", issuerEdit);
+        form->addRow("Label:", labelEdit);
+        form->addRow("Secret Key:", secretEdit);
+        form->addRow("Period (sec):", periodSpin);
+        form->addRow("Digits:", digitsSpin);
+        
+        QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        form->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        
+        if (dialog.exec() == QDialog::Accepted) {
+            QStringList entry;
+            entry << issuerEdit->text().trimmed() << labelEdit->text().trimmed()
+                  << parsed.secret << QString::number(periodSpin->value())
+                  << QString::number(digitsSpin->value());
+            totpEntries.append(entry);
+            saveTOTPEntries();
+            refreshTOTPCodes();
+            QMessageBox::information(this, "Success", "2FA entry added from QR code!");
+        }
+    }
+    
+    // v1.2: Delete selected TOTP entry
+    void deleteTOTPEntry() {
+        QModelIndexList selection = totpTable->selectionModel()->selectedRows();
+        if (selection.isEmpty()) {
+            QMessageBox::warning(this, "Action Required", "Please select a row to delete.");
+            return;
+        }
+        
+        QMessageBox::StandardButton reply = QMessageBox::question(this, "Confirm Deletion",
+            "Are you sure you want to delete the selected 2FA entry? This cannot be undone.",
+            QMessageBox::Yes | QMessageBox::No);
+        if (reply != QMessageBox::Yes) return;
+        
+        int row = selection.first().row();
+        if (row >= 0 && row < totpEntries.size()) {
+            totpEntries.removeAt(row);
+            saveTOTPEntries();
+            refreshTOTPCodes();
+        }
+    }
+    
+    // v1.2: Refresh TOTP codes in the table (called every second)
+    void refreshTOTPCodes() {
+        if (totpEntries.isEmpty()) {
+            totpTable->setRowCount(0);
+            return;
+        }
+        
+        totpTable->blockSignals(true);
+        totpTable->setRowCount(totpEntries.size());
+        
+        qint64 currentTime = QDateTime::currentDateTime().toSecsSinceEpoch();
+        
+        for (int i = 0; i < totpEntries.size(); ++i) {
+            const QStringList &entry = totpEntries[i];
+            QString issuer = entry.value(0);
+            QString label = entry.value(1);
+            QString secret = entry.value(2);
+            int period = entry.value(3).toInt();
+            if (period <= 0) period = 30;
+            int digits = entry.value(4).toInt();
+            if (digits <= 0) digits = 6;
+            
+            QString code = generateTOTP(secret, period, digits);
+            
+            // Time remaining in current period
+            int timeLeft = period - (currentTime % period);
+            
+            totpTable->setItem(i, 0, new QTableWidgetItem(issuer));
+            totpTable->setItem(i, 1, new QTableWidgetItem(label));
+            
+            QTableWidgetItem *codeItem = new QTableWidgetItem(code);
+            codeItem->setTextAlignment(Qt::AlignCenter);
+            QFont codeFont = codeItem->font();
+            codeFont.setFamily("Monospace");
+            codeFont.setBold(true);
+            codeFont.setPointSize(14);
+            codeItem->setFont(codeFont);
+            totpTable->setItem(i, 2, codeItem);
+            
+            totpTable->setItem(i, 3, new QTableWidgetItem(QString::number(period) + "s"));
+            
+            QTableWidgetItem *timeItem = new QTableWidgetItem(QString::number(timeLeft) + "s");
+            timeItem->setTextAlignment(Qt::AlignCenter);
+            // Color the time remaining: green > 10s, yellow 5-10s, red < 5s
+            if (timeLeft <= 5) {
+                timeItem->setForeground(QBrush(QColor("#CF6679")));
+            } else if (timeLeft <= 10) {
+                timeItem->setForeground(QBrush(QColor("#FFAA00")));
+            } else {
+                timeItem->setForeground(QBrush(QColor("#4CAF50")));
+            }
+            totpTable->setItem(i, 4, timeItem);
+        }
+        
+        totpTable->blockSignals(false);
+    }
+    
+    // v1.2: Copy TOTP code to clipboard
+    void copyTOTPCode(int row) {
+        if (row < 0 || row >= totpEntries.size()) return;
+        
+        QTableWidgetItem *codeItem = totpTable->item(row, 2);
+        if (!codeItem) return;
+        
+        QString code = codeItem->text();
+        QApplication::clipboard()->setText(code);
+        
+        totpStatusLabel->setText("Code copied! Auto-clears in 30s...");
+        
+        QTimer::singleShot(30000, []() {
+            QApplication::clipboard()->clear();
+        });
+        QTimer::singleShot(31000, [this]() {
+            totpStatusLabel->setText("Codes refresh automatically every second.");
+        });
+    }
+    
+    // v1.2: Save TOTP entries to encrypted file
+    void saveTOTPEntries() {
+        if (totpFilename.isEmpty()) totpFilename = VAULT_DIR + "/totp.dat";
+        
+        // Serialize TOTP entries: count\nissuer|label|secret|period|digits\n...
+        QByteArray totpData;
+        QTextStream stream(&totpData, QIODevice::WriteOnly);
+        stream << totpEntries.size() << "\n";
+        for (const QStringList &entry : totpEntries) {
+            stream << entry.join("|") << "\n";
+        }
+        stream.flush();
+        
+        // Encrypt with same master key
+        QByteArray salt(AES_SALT_SIZE, '\0');
+        QByteArray iv(AES_IV_SIZE, '\0');
+        RAND_bytes((unsigned char*)salt.data(), salt.size());
+        RAND_bytes((unsigned char*)iv.data(), iv.size());
+        
+        QByteArray derivedKey = deriveKey(masterKey, salt);
+        QByteArray encryptedData = encrypt(totpData, derivedKey, iv);
+        
+        if (encryptedData.isEmpty()) {
+            secureClear(derivedKey);
+            secureClear(totpData);
+            QMessageBox::critical(this, "Error", "Could not encrypt 2FA data.");
+            return;
+        }
+        
+        QByteArray mac = generateHMAC(encryptedData, derivedKey);
+        
+        QString tmpPath = totpFilename + ".tmp";
+        QFile file(tmpPath);
+        if (file.open(QIODevice::WriteOnly)) {
+            file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+            file.write(VAULT_MAGIC, 4);
+            QDataStream versionStream(&file);
+            versionStream.setByteOrder(QDataStream::BigEndian);
+            versionStream << (quint16)VAULT_VERSION_11;
+            file.write(salt);
+            file.write(iv);
+            file.write(mac);
+            file.write(encryptedData);
+            file.close();
+            
+            QFile::remove(totpFilename);
+            QFile::rename(tmpPath, totpFilename);
+            
+            secureClear(derivedKey);
+            secureClear(totpData);
+        }
+    }
+    
+    // v1.2: Load TOTP entries from encrypted file
+    void loadTOTPEntries() {
+        totpEntries.clear();
+        
+        QFile file(totpFilename);
+        if (!file.open(QIODevice::ReadOnly)) return; // No file = no entries yet
+        
+        QByteArray fullData = file.readAll();
+        file.close();
+        
+        if (fullData.size() < 6 || fullData.left(4) != VAULT_MAGIC) return;
+        
+        QByteArray salt = fullData.mid(6, AES_SALT_SIZE);
+        QByteArray iv = fullData.mid(6 + AES_SALT_SIZE, AES_IV_SIZE);
+        QByteArray mac = fullData.mid(6 + AES_SALT_SIZE + AES_IV_SIZE, AES_MAC_SIZE);
+        QByteArray encryptedData = fullData.mid(6 + AES_SALT_SIZE + AES_IV_SIZE + AES_MAC_SIZE);
+        
+        if (salt.size() != AES_SALT_SIZE || iv.size() != AES_IV_SIZE || encryptedData.isEmpty()) return;
+        
+        QByteArray derivedKey = deriveKey(masterKey, salt);
+        if (!verifyHMAC(encryptedData, mac, derivedKey)) {
+            secureClear(derivedKey);
+            return;
+        }
+        
+        QByteArray plainTextData = decrypt(encryptedData, derivedKey, iv);
+        secureClear(derivedKey);
+        
+        if (plainTextData.isEmpty()) return;
+        
+        QTextStream stream(&plainTextData, QIODevice::ReadOnly);
+        QString line = stream.readLine();
+        bool ok;
+        int count = line.toInt(&ok);
+        if (!ok) {
+            secureClear(plainTextData);
+            return;
+        }
+        
+        for (int i = 0; i < count; ++i) {
+            QString rowLine = stream.readLine();
+            QStringList fields = rowLine.split('|');
+            if (fields.size() >= 5) {
+                totpEntries.append(fields);
+            }
+        }
+        
+        secureClear(plainTextData);
+    }
+    
+    // v1.2: ===== SECURITY SCORE PAGE =====
+    QWidget* createSecurityScorePage() {
+        QWidget *scorePage = new QWidget();
+        
+        // v1.2: Wrap in scroll area for low-resolution displays
+        QScrollArea *scrollArea = new QScrollArea();
+        scrollArea->setWidgetResizable(true);
+        scrollArea->setFrameShape(QFrame::NoFrame);
+        
+        QWidget *contentWidget = new QWidget();
+        QVBoxLayout *mainLayout = new QVBoxLayout(contentWidget);
+        mainLayout->setSpacing(10);
+        mainLayout->setContentsMargins(12, 12, 12, 12);
+        
+        QLabel *headerLabel = new QLabel("<h2>Password Security Score</h2>");
+        mainLayout->addWidget(headerLabel);
+        
+        QLabel *descLabel = new QLabel("Analyze your vault to see how secure your passwords are. "
+                                       "The score is based on uniqueness, complexity, and estimated "
+                                       "brute-force resistance. This helps you understand where to improve.");
+        descLabel->setWordWrap(true);
+        descLabel->setStyleSheet("QLabel { color: #A0A0A0; font-size: 11pt; background: transparent; }");
+        mainLayout->addWidget(descLabel);
+        
+        // Overall score
+        QGroupBox *overallGroup = new QGroupBox("Overall Security Score");
+        QVBoxLayout *overallLayout = new QVBoxLayout(overallGroup);
+        
+        scoreOverallLabel = new QLabel("Score: -- / 100");
+        scoreOverallLabel->setStyleSheet("QLabel { font-size: 18pt; font-weight: bold; color: #E0E0E0; background: transparent; }");
+        scoreOverallBar = new QProgressBar();
+        scoreOverallBar->setRange(0, 100);
+        scoreOverallBar->setValue(0);
+        scoreOverallBar->setTextVisible(false);
+        scoreOverallBar->setMinimumHeight(30);
+        
+        overallLayout->addWidget(scoreOverallLabel);
+        overallLayout->addWidget(scoreOverallBar);
+        mainLayout->addWidget(overallGroup);
+        
+        // Uniqueness score
+        QGroupBox *uniqGroup = new QGroupBox("Uniqueness (No Reused Passwords)");
+        QVBoxLayout *uniqLayout = new QVBoxLayout(uniqGroup);
+        
+        scoreUniquenessLabel = new QLabel("Score: -- / 100");
+        scoreUniquenessLabel->setStyleSheet("QLabel { font-size: 14pt; font-weight: bold; color: #E0E0E0; background: transparent; }");
+        scoreUniquenessBar = new QProgressBar();
+        scoreUniquenessBar->setRange(0, 100);
+        scoreUniquenessBar->setValue(0);
+        scoreUniquenessBar->setTextVisible(false);
+        scoreUniquenessBar->setMinimumHeight(24);
+        
+        uniqLayout->addWidget(scoreUniquenessLabel);
+        uniqLayout->addWidget(scoreUniquenessBar);
+        mainLayout->addWidget(uniqGroup);
+        
+        // Complexity score
+        QGroupBox *compGroup = new QGroupBox("Complexity (Brute-Force Resistance)");
+        QVBoxLayout *compLayout = new QVBoxLayout(compGroup);
+        
+        scoreComplexityLabel = new QLabel("Score: -- / 100");
+        scoreComplexityLabel->setStyleSheet("QLabel { font-size: 14pt; font-weight: bold; color: #E0E0E0; background: transparent; }");
+        scoreComplexityBar = new QProgressBar();
+        scoreComplexityBar->setRange(0, 100);
+        scoreComplexityBar->setValue(0);
+        scoreComplexityBar->setTextVisible(false);
+        scoreComplexityBar->setMinimumHeight(24);
+        
+        compLayout->addWidget(scoreComplexityLabel);
+        compLayout->addWidget(scoreComplexityBar);
+        mainLayout->addWidget(compGroup);
+        
+        // Detailed breakdown
+        QGroupBox *breakdownGroup = new QGroupBox("Detailed Breakdown");
+        QVBoxLayout *breakdownLayout = new QVBoxLayout(breakdownGroup);
+        
+        scoreBreakdownLabel = new QLabel("Click 'Analyze' to see your security breakdown.");
+        scoreBreakdownLabel->setWordWrap(true);
+        scoreBreakdownLabel->setStyleSheet("QLabel { font-family: 'Monospace'; font-size: 11pt; color: #E0E0E0; background: transparent; }");
+        scoreBreakdownLabel->setTextFormat(Qt::RichText);
+        breakdownLayout->addWidget(scoreBreakdownLabel);
+        mainLayout->addWidget(breakdownGroup);
+        
+        // Refresh button
+        scoreRefreshBtn = new QPushButton("Analyze Vault");
+        scoreRefreshBtn->setToolTip("Recalculate security scores based on current vault contents");
+        mainLayout->addWidget(scoreRefreshBtn);
+        
+        connect(scoreRefreshBtn, &QPushButton::clicked, this, &PasswordApp::refreshSecurityScore);
+        
+        mainLayout->addStretch();
+        
+        // v1.2: Set content in scroll area, then add scroll area to the page
+        scrollArea->setWidget(contentWidget);
+        QVBoxLayout *pageLayout = new QVBoxLayout(scorePage);
+        pageLayout->setContentsMargins(0, 0, 0, 0);
+        pageLayout->addWidget(scrollArea);
+        
+        return scorePage;
+    }
+    
+    // v1.2: Calculate and display security score
+    void refreshSecurityScore() {
+        int totalEntries = vaultTable->rowCount();
+        if (totalEntries == 0) {
+            scoreOverallLabel->setText("Score: N/A (empty vault)");
+            scoreOverallBar->setValue(0);
+            scoreUniquenessLabel->setText("Score: N/A");
+            scoreUniquenessBar->setValue(0);
+            scoreComplexityLabel->setText("Score: N/A");
+            scoreComplexityBar->setValue(0);
+            scoreBreakdownLabel->setText("Add some passwords to your vault to see your security score.");
+            return;
+        }
+        
+        // Collect all passwords
+        QStringList passwords;
+        for (int i = 0; i < totalEntries; ++i) {
+            QTableWidgetItem *item = vaultTable->item(i, 3); // Password column
+            if (item) {
+                passwords << item->text();
+            }
+        }
+        
+        if (passwords.isEmpty()) {
+            scoreBreakdownLabel->setText("No passwords found in vault.");
+            return;
+        }
+        
+        // === UNIQUENESS SCORE ===
+        // Count unique passwords vs duplicates
+        QSet<QString> uniqueSet;
+        QMap<QString, int> passwordCounts;
+        int duplicateCount = 0;
+        
+        for (const QString &pass : passwords) {
+            passwordCounts[pass]++;
+            if (passwordCounts[pass] > 1) duplicateCount++;
+        }
+        uniqueSet = QSet<QString>(passwords.begin(), passwords.end());
+        
+        int uniqueCount = uniqueSet.size();
+        int uniquenessScore = (int)((double)uniqueCount / totalEntries * 100);
+        
+        // === COMPLEXITY SCORE ===
+        // Based on average entropy and character variety
+        double totalEntropy = 0;
+        int weakCount = 0;      // < 40 bits
+        int moderateCount = 0;  // 40-60 bits
+        int strongCount = 0;    // 60-80 bits
+        int veryStrongCount = 0; // > 80 bits
+        int shortCount = 0;     // < 12 chars
+        int noUpperCount = 0;
+        int noDigitCount = 0;
+        int noSpecialCount = 0;
+        int noLowerCount = 0;
+        
+        for (const QString &pass : passwords) {
+            if (pass.isEmpty()) continue;
+            
+            bool hasLower = false, hasUpper = false, hasDigit = false, hasSpecial = false;
+            for (const QChar &c : pass) {
+                if (c.isLower()) hasLower = true;
+                else if (c.isUpper()) hasUpper = true;
+                else if (c.isDigit()) hasDigit = true;
+                else hasSpecial = true;
+            }
+            
+            int poolSize = 0;
+            if (hasLower) poolSize += 26;
+            if (hasUpper) poolSize += 26;
+            if (hasDigit) poolSize += 10;
+            if (hasSpecial) poolSize += 32;
+            if (poolSize == 0) poolSize = 26;
+            
+            double entropy = pass.length() * std::log2(poolSize);
+            totalEntropy += entropy;
+            
+            if (entropy < 40) weakCount++;
+            else if (entropy < 60) moderateCount++;
+            else if (entropy < 80) strongCount++;
+            else veryStrongCount++;
+            
+            if (pass.length() < 12) shortCount++;
+            if (!hasUpper) noUpperCount++;
+            if (!hasDigit) noDigitCount++;
+            if (!hasSpecial) noSpecialCount++;
+            if (!hasLower) noLowerCount++;
+        }
+        
+        double avgEntropy = totalEntropy / passwords.size();
+        
+        // Complexity score: weighted combination
+        // 50% from average entropy (0-80+ bits maps to 0-100)
+        // 25% from character variety (4 types = 100, 3 = 75, 2 = 50, 1 = 25)
+        // 25% from length adequacy (min 12 chars recommended)
+        int entropyScore = (int)qMin(100.0, (avgEntropy / 80.0) * 100);
+        
+        double avgVariety = 4.0 - (noLowerCount + noUpperCount + noDigitCount + noSpecialCount) / (double)passwords.size();
+        int varietyScore = (int)((avgVariety / 4.0) * 100);
+        
+        int lengthScore = (int)((1.0 - (double)shortCount / passwords.size()) * 100);
+        
+        int complexityScore = (entropyScore * 50 + varietyScore * 25 + lengthScore * 25) / 100;
+        
+        // === OVERALL SCORE ===
+        // 40% uniqueness, 60% complexity
+        int overallScore = (uniquenessScore * 40 + complexityScore * 60) / 100;
+        
+        // Helper lambda for score color
+        auto scoreColor = [](int score) -> QString {
+            if (score < 40) return "#CF6679"; // red
+            else if (score < 60) return "#FFAA00"; // orange
+            else if (score < 80) return "#FFD54F"; // yellow
+            else return "#4CAF50"; // green
+        };
+        
+        // Helper for grade label
+        auto gradeLabel = [](int score) -> QString {
+            if (score < 40) return "Poor";
+            else if (score < 60) return "Weak";
+            else if (score < 75) return "Moderate";
+            else if (score < 90) return "Strong";
+            else return "Excellent";
+        };
+        
+        // Update overall
+        scoreOverallLabel->setText(QString("Score: %1 / 100 (%2)").arg(overallScore).arg(gradeLabel(overallScore)));
+        scoreOverallLabel->setStyleSheet(QString("QLabel { font-size: 18pt; font-weight: bold; color: %1; background: transparent; }").arg(scoreColor(overallScore)));
+        scoreOverallBar->setValue(overallScore);
+        scoreOverallBar->setStyleSheet(QString("QProgressBar { border: 1px solid #2C2C2C; border-radius: 4px; background-color: #1E1E1E; }"
+                                                "QProgressBar::chunk { background-color: %1; border-radius: 3px; }").arg(scoreColor(overallScore)));
+        
+        // Update uniqueness
+        scoreUniquenessLabel->setText(QString("Score: %1 / 100 (%2)").arg(uniquenessScore).arg(gradeLabel(uniquenessScore)));
+        scoreUniquenessLabel->setStyleSheet(QString("QLabel { font-size: 14pt; font-weight: bold; color: %1; background: transparent; }").arg(scoreColor(uniquenessScore)));
+        scoreUniquenessBar->setValue(uniquenessScore);
+        scoreUniquenessBar->setStyleSheet(QString("QProgressBar { border: 1px solid #2C2C2C; border-radius: 4px; background-color: #1E1E1E; }"
+                                                   "QProgressBar::chunk { background-color: %1; border-radius: 3px; }").arg(scoreColor(uniquenessScore)));
+        
+        // Update complexity
+        scoreComplexityLabel->setText(QString("Score: %1 / 100 (%2)").arg(complexityScore).arg(gradeLabel(complexityScore)));
+        scoreComplexityLabel->setStyleSheet(QString("QLabel { font-size: 14pt; font-weight: bold; color: %1; background: transparent; }").arg(scoreColor(complexityScore)));
+        scoreComplexityBar->setValue(complexityScore);
+        scoreComplexityBar->setStyleSheet(QString("QProgressBar { border: 1px solid #2C2C2C; border-radius: 4px; background-color: #1E1E1E; }"
+                                                   "QProgressBar::chunk { background-color: %1; border-radius: 3px; }").arg(scoreColor(complexityScore)));
+        
+        // Build detailed breakdown
+        // Estimate brute-force time for average password
+        // At 10 billion guesses per second (offline GPU attack)
+        double guessesPerSec = 1e10;
+        double secondsToCrack = pow(2, avgEntropy) / guessesPerSec;
+        QString crackTimeStr;
+        if (secondsToCrack < 1) crackTimeStr = "instantly";
+        else if (secondsToCrack < 60) crackTimeStr = QString("%1 seconds").arg((int)secondsToCrack);
+        else if (secondsToCrack < 3600) crackTimeStr = QString("%1 minutes").arg((int)(secondsToCrack / 60));
+        else if (secondsToCrack < 86400) crackTimeStr = QString("%1 hours").arg((int)(secondsToCrack / 3600));
+        else if (secondsToCrack < 2592000) crackTimeStr = QString("%1 days").arg((int)(secondsToCrack / 86400));
+        else if (secondsToCrack < 31536000) crackTimeStr = QString("%1 months").arg((int)(secondsToCrack / 2592000));
+        else if (secondsToCrack < 315360000) crackTimeStr = QString("%1 years").arg((int)(secondsToCrack / 31536000));
+        else if (secondsToCrack < 31536000000.0) crackTimeStr = QString("%1 years").arg((int)(secondsToCrack / 31536000));
+        else if (secondsToCrack < 3.15e16) crackTimeStr = QString("%1 thousand years").arg((int)(secondsToCrack / 3.15e10));
+        else if (secondsToCrack < 3.15e19) crackTimeStr = QString("%1 million years").arg((int)(secondsToCrack / 3.15e13));
+        else crackTimeStr = "billions of years+";
+        
+        QString breakdown = QString(
+            "<table cellpadding='4' style='font-size: 11pt;'>"
+            "<tr><td><b>Total entries:</b></td><td>%1</td></tr>"
+            "<tr><td><b>Unique passwords:</b></td><td>%2 (%3% unique)</td></tr>"
+            "<tr><td><b>Duplicate passwords:</b></td><td>%4</td></tr>"
+            "<tr><td></td><td></td></tr>"
+            "<tr><td><b>Avg entropy:</b></td><td>%5 bits</td></tr>"
+            "<tr><td><b>Est. brute-force time:</b></td><td>%6 (at 10B guesses/sec)</td></tr>"
+            "<tr><td></td><td></td></tr>"
+            "<tr><td><b>Strength distribution:</b></td><td></td></tr>"
+            "<tr><td>&nbsp;&nbsp;Very Strong (80+ bits):</td><td>%7</td></tr>"
+            "<tr><td>&nbsp;&nbsp;Strong (60-80 bits):</td><td>%8</td></tr>"
+            "<tr><td>&nbsp;&nbsp;Moderate (40-60 bits):</td><td>%9</td></tr>"
+            "<tr><td>&nbsp;&nbsp;Weak (&lt;40 bits):</td><td>%10</td></tr>"
+            "<tr><td></td><td></td></tr>"
+            "<tr><td><b>Character usage gaps:</b></td><td></td></tr>"
+            "<tr><td>&nbsp;&nbsp;Missing uppercase:</td><td>%11 password(s)</td></tr>"
+            "<tr><td>&nbsp;&nbsp;Missing digits:</td><td>%12 password(s)</td></tr>"
+            "<tr><td>&nbsp;&nbsp;Missing special chars:</td><td>%13 password(s)</td></tr>"
+            "<tr><td>&nbsp;&nbsp;Short (&lt;12 chars):</td><td>%14 password(s)</td></tr>"
+            "<tr><td></td><td></td></tr>"
+            "<tr><td><b>Scoring breakdown:</b></td><td></td></tr>"
+            "<tr><td>&nbsp;&nbsp;Entropy (avg vs 80-bit max):</td><td>%15 / 100</td></tr>"
+            "<tr><td>&nbsp;&nbsp;Character variety (4 types):</td><td>%16 / 100</td></tr>"
+            "<tr><td>&nbsp;&nbsp;Length adequacy (min 12):</td><td>%17 / 100</td></tr>"
+            "</table>"
+            "<br><i style='color: #A0A0A0;'>Tip: Use unique passwords for each account, "
+            "mix uppercase, lowercase, digits, and special characters, and aim for 16+ characters "
+            "for strong brute-force resistance.</i>"
+        ).arg(totalEntries)
+         .arg(uniqueCount)
+         .arg((int)((double)uniqueCount / totalEntries * 100))
+         .arg(duplicateCount)
+         .arg(QString::number(avgEntropy, 'f', 1))
+         .arg(crackTimeStr)
+         .arg(veryStrongCount)
+         .arg(strongCount)
+         .arg(moderateCount)
+         .arg(weakCount)
+         .arg(noUpperCount)
+         .arg(noDigitCount)
+         .arg(noSpecialCount)
+         .arg(shortCount)
+         .arg(entropyScore)
+         .arg(varietyScore)
+         .arg(lengthScore);
+        
+        scoreBreakdownLabel->setText(breakdown);
+    }
+    
+    // v1.2: ===== BACKUP / RESTORE =====
+    // Export passwords as unencrypted CSV (for syncing with other apps)
+    void exportPasswordsBackup() {
+        QMessageBox::StandardButton reply = QMessageBox::warning(this, 
+            "SECURITY WARNING",
+            "<b>WARNING:</b> Exporting creates a <b>PLAINTEXT</b> file containing all your passwords!\n\n"
+            "This file will NOT be encrypted. Store it securely and delete after syncing.\n\n"
+            "Continue with export?",
+            QMessageBox::Yes | QMessageBox::No);
+        if (reply != QMessageBox::Yes) return;
+        
+        QString fileName = QFileDialog::getSaveFileName(this, "Export Passwords Backup", 
+                                                        "Passwords.csv", "CSV Files (*.csv)");
+        if (fileName.isEmpty()) return;
+        
+        QFile file(fileName);
+        if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+            QTextStream out(&file);
+            out << "Website,URL,Username,Password,Notes\n";
+            for (int i = 0; i < vaultTable->rowCount(); ++i) {
+                QStringList fields;
+                for (int j = 0; j < 5; ++j) {
+                    QTableWidgetItem *item = vaultTable->item(i, j);
+                    // Quote fields containing commas
+                    QString text = item ? item->text() : "";
+                    if (text.contains(',') || text.contains('"')) {
+                        text.replace('"', "\"\"");
+                        text = "\"" + text + "\"";
+                    }
+                    fields << text;
+                }
+                out << fields.join(",") << "\n";
+            }
+            file.close();
+            QMessageBox::information(this, "Export Complete",
+                QString("Exported %1 passwords to:\n%2\n\nREMEMBER: This file is unencrypted!").arg(vaultTable->rowCount()).arg(fileName));
+        }
+    }
+    
+    // v1.2: Import passwords from CSV backup
+    void importPasswordsBackup() {
+        QString fileName = QFileDialog::getOpenFileName(this, "Import Passwords Backup",
+                                                        QDir::homePath(), "CSV Files (*.csv *.CSV);;All Files (*)");
+        if (fileName.isEmpty()) return;
+        
+        QFile file(fileName);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            QMessageBox::critical(this, "Error", "Could not open file for reading.");
+            return;
+        }
+        
+        QTextStream in(&file);
+        int rowsAdded = 0;
+        if (!in.atEnd()) in.readLine(); // Skip header
+        
+        vaultTable->setSortingEnabled(false);
+        vaultTable->blockSignals(true);
+        
+        while (!in.atEnd()) {
+            QString line = in.readLine();
+            QStringList fields = parseCSVLine(line);
+            if (fields.size() >= 5) {
+                int row = vaultTable->rowCount();
+                vaultTable->insertRow(row);
+                vaultTable->setItem(row, 0, new QTableWidgetItem(fields[0].trimmed()));
+                vaultTable->setItem(row, 1, new QTableWidgetItem(fields[1].trimmed()));
+                vaultTable->setItem(row, 2, new QTableWidgetItem(fields[2].trimmed()));
+                vaultTable->setItem(row, 3, new QTableWidgetItem(fields[3].trimmed()));
+                QString notes = fields[4];
+                for (int f = 5; f < fields.size(); ++f) notes += "," + fields[f];
+                vaultTable->setItem(row, 4, new QTableWidgetItem(notes.trimmed()));
+                rowsAdded++;
+            }
+        }
+        file.close();
+        
+        vaultTable->setSortingEnabled(true);
+        vaultTable->blockSignals(false);
+        
+        QMessageBox::information(this, "Import Complete", 
+            QString("%1 passwords imported. Vault auto-saved.").arg(rowsAdded));
+        saveVault();
+    }
+    
+    // v1.2: Export 2FA tokens - supports multiple formats for cross-app compatibility
+    void exportTOTPBackup() {
+        if (totpEntries.isEmpty()) {
+            QMessageBox::information(this, "No Data", "No 2FA entries to export.");
+            return;
+        }
+        
+        QMessageBox::StandardButton reply = QMessageBox::warning(this,
+            "SECURITY WARNING",
+            "<b>WARNING:</b> Exporting 2FA secrets creates a <b>PLAINTEXT</b> file!\n\n"
+            "Anyone with this file can generate your 2FA codes. Store securely and delete after syncing.\n\n"
+            "Continue with export?",
+            QMessageBox::Yes | QMessageBox::No);
+        if (reply != QMessageBox::Yes) return;
+        
+        // Let user choose export format
+        QStringList formats;
+        formats << "PassManager JSON (*.json)" 
+                << "Ente Auth Plain Text (*.txt)" 
+                << "Aegis JSON (*.json)";
+        
+        bool ok;
+        QString selectedFormat = QInputDialog::getItem(this, "Choose Export Format",
+            "Select the export format:", formats, 0, false, &ok);
+        if (!ok || selectedFormat.isEmpty()) return;
+        
+        // Determine default file extension
+        QString defaultName = "2FATOKENS";
+        if (selectedFormat.startsWith("Ente Auth")) defaultName = "2FATOKENS.txt";
+        else defaultName = "2FATOKENS.json";
+        
+        QString fileName = QFileDialog::getSaveFileName(this, "Export 2FA Backup",
+                                                        defaultName, "All Files (*)");
+        if (fileName.isEmpty()) return;
+        
+        QFile file(fileName);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QMessageBox::critical(this, "Error", "Could not open file for writing.");
+            return;
+        }
+        file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+        QTextStream out(&file);
+        
+        if (selectedFormat.startsWith("PassManager JSON")) {
+            // PassManager native JSON format
+            out << "[\n";
+            for (int i = 0; i < totpEntries.size(); ++i) {
+                const QStringList &entry = totpEntries[i];
+                out << "  {\n";
+                out << "    \"issuer\": \"" << entry.value(0).replace('"', "\\\"") << "\",\n";
+                out << "    \"label\": \"" << entry.value(1).replace('"', "\\\"") << "\",\n";
+                out << "    \"secret\": \"" << entry.value(2).replace('"', "\\\"") << "\",\n";
+                out << "    \"period\": " << entry.value(3, "30") << ",\n";
+                out << "    \"digits\": " << entry.value(4, "6") << "\n";
+                out << "  }";
+                if (i < totpEntries.size() - 1) out << ",";
+                out << "\n";
+            }
+            out << "]\n";
+        } else if (selectedFormat.startsWith("Ente Auth")) {
+            // Ente Auth plain text format: otpauth:// URIs, one per line
+            for (const QStringList &entry : totpEntries) {
+                QString issuer = entry.value(0);
+                QString label = entry.value(1);
+                QString secret = entry.value(2);
+                int period = entry.value(3, "30").toInt();
+                if (period <= 0) period = 30;
+                int digits = entry.value(4, "6").toInt();
+                if (digits <= 0) digits = 6;
+                
+                // Build otpauth:// URI
+                QString uri = "otpauth://totp/";
+                if (!issuer.isEmpty()) {
+                    uri += QUrl::toPercentEncoding(issuer) + ":" + QUrl::toPercentEncoding(label);
+                } else {
+                    uri += QUrl::toPercentEncoding(label);
+                }
+                uri += "?secret=" + secret;
+                if (!issuer.isEmpty()) uri += "&issuer=" + QUrl::toPercentEncoding(issuer);
+                uri += QString("&period=%1&digits=%2").arg(period).arg(digits);
+                out << uri << "\n";
+            }
+        } else if (selectedFormat.startsWith("Aegis")) {
+            // Aegis JSON format
+            out << "{\n";
+            out << "  \"db\": {\n";
+            out << "    \"version\": 2,\n";
+            out << "    \"entries\": [\n";
+            for (int i = 0; i < totpEntries.size(); ++i) {
+                const QStringList &entry = totpEntries[i];
+                out << "      {\n";
+                out << "        \"type\": \"totp\",\n";
+                out << "        \"uuid\": \"" << QUuid::createUuid().toString(QUuid::WithoutBraces) << "\",\n";
+                out << "        \"name\": \"" << entry.value(1).replace('"', "\\\"") << "\",\n";
+                out << "        \"issuer\": \"" << entry.value(0).replace('"', "\\\"") << "\",\n";
+                out << "        \"note\": \"\",\n";
+                out << "        \"favorite\": false,\n";
+                out << "        \"info\": {\n";
+                out << "          \"secret\": \"" << entry.value(2) << "\",\n";
+                out << "          \"algo\": \"SHA1\",\n";
+                out << "          \"digits\": " << entry.value(4, "6") << ",\n";
+                out << "          \"period\": " << entry.value(3, "30") << "\n";
+                out << "        }\n";
+                out << "      }";
+                if (i < totpEntries.size() - 1) out << ",";
+                out << "\n";
+            }
+            out << "    ]\n";
+            out << "  }\n";
+            out << "}\n";
+        }
+        file.close();
+        
+        QMessageBox::information(this, "Export Complete",
+            QString("Exported %1 2FA entries to:\n%2\n\nFormat: %3\n\nREMEMBER: This file contains unencrypted secrets!")
+                .arg(totpEntries.size()).arg(fileName).arg(selectedFormat));
+    }
+    
+    // v1.2: Import 2FA tokens - auto-detects format (PassManager JSON, Aegis JSON, Ente Auth plain text)
+    void importTOTPBackup() {
+        QString fileName = QFileDialog::getOpenFileName(this, "Import 2FA Backup",
+                                                        QDir::homePath(), 
+                                                        "2FA Files (*.json *.JSON *.txt *.TXT);;All Files (*)");
+        if (fileName.isEmpty()) return;
+        
+        QFile file(fileName);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            QMessageBox::critical(this, "Error", "Could not open file for reading.");
+            return;
+        }
+        
+        QTextStream in(&file);
+        QString content = in.readAll();
+        file.close();
+        
+        int imported = 0;
+        
+        // Auto-detect format
+        if (content.contains("otpauth://totp/", Qt::CaseInsensitive)) {
+            // Ente Auth plain text format: otpauth:// URIs, one per line
+            QStringList lines = content.split('\n', Qt::SkipEmptyParts);
+            for (const QString &line : lines) {
+                QString trimmed = line.trimmed();
+                if (trimmed.isEmpty() || trimmed.startsWith('#')) continue;
+                // Handle comma-separated entries too
+                QStringList uris;
+                if (trimmed.contains(',')) {
+                    uris = trimmed.split(',');
+                } else {
+                    uris << trimmed;
+                }
+                for (const QString &uri : uris) {
+                    if (uri.startsWith("otpauth://totp/", Qt::CaseInsensitive)) {
+                        TOTPEntry parsed = parseOtpAuthURI(uri.trimmed());
+                        if (!parsed.secret.isEmpty()) {
+                            QStringList entry;
+                            entry << parsed.issuer << parsed.label << parsed.secret
+                                  << QString::number(parsed.period) << QString::number(parsed.digits);
+                            totpEntries.append(entry);
+                            imported++;
+                        }
+                    }
+                }
+            }
+        } else if (content.contains("\"db\"", Qt::CaseInsensitive) && content.contains("\"entries\"", Qt::CaseInsensitive)) {
+            // Aegis JSON format: db.entries[].info.secret, .name, .issuer, .info.period, .info.digits
+            QRegularExpression entryRegex(
+                "\\{[^}]*\"type\"\\s*:\\s*\"totp\"[^}]*"
+                "\"name\"\\s*:\\s*\"([^\"]*)\"[^}]*"
+                "\"issuer\"\\s*:\\s*\"([^\"]*)\"[^}]*"
+                "\"info\"\\s*:\\s*\\{[^}]*"
+                "\"secret\"\\s*:\\s*\"([^\"]*)\"[^}]*"
+                "\"algo\"\\s*:\\s*\"([^\"]*)\"[^}]*"
+                "\"digits\"\\s*:\\s*(\\d+)[^}]*"
+                "\"period\"\\s*:\\s*(\\d+)"
+            );
+            QRegularExpressionMatchIterator it = entryRegex.globalMatch(content);
+            while (it.hasNext()) {
+                QRegularExpressionMatch match = it.next();
+                QStringList entry;
+                entry << match.captured(2)  // issuer
+                      << match.captured(1)  // name (label)
+                      << match.captured(3)  // secret
+                      << match.captured(5)  // period
+                      << match.captured(4); // digits
+                totpEntries.append(entry);
+                imported++;
+            }
+        } else {
+            // Try PassManager JSON format (array of objects with issuer/label/secret/period/digits)
+            QRegularExpression entryRegex(
+                "\\{[^}]*\"issuer\"\\s*:\\s*\"([^\"]*)\"[^}]*"
+                "\"label\"\\s*:\\s*\"([^\"]*)\"[^}]*"
+                "\"secret\"\\s*:\\s*\"([^\"]*)\"[^}]*"
+                "\"period\"\\s*:\\s*(\\d+)[^}]*"
+                "\"digits\"\\s*:\\s*(\\d+)"
+            );
+            QRegularExpressionMatchIterator it = entryRegex.globalMatch(content);
+            while (it.hasNext()) {
+                QRegularExpressionMatch match = it.next();
+                QStringList entry;
+                entry << match.captured(1)  // issuer
+                      << match.captured(2)  // label
+                      << match.captured(3)  // secret
+                      << match.captured(4)  // period
+                      << match.captured(5); // digits
+                totpEntries.append(entry);
+                imported++;
+            }
+        }
+        
+        if (imported > 0) {
+            saveTOTPEntries();
+            refreshTOTPCodes();
+            QMessageBox::information(this, "Import Complete",
+                QString("%1 2FA entries imported.").arg(imported));
+        } else {
+            QMessageBox::critical(this, "Import Failed", 
+                "No valid 2FA entries found in the file.\n"
+                "Supported formats: PassManager JSON, Aegis JSON, Ente Auth plain text.\n\n"
+                "Ensure the file was exported from a supported 2FA app.");
+        }
+    }
+    
+private:
     void applyDarkTheme() {
+        // v1.2: Autobahn Defender theme for consistent branding across applications
+        // Color palette matches Autobahn Defender: dark background, blue accents
         this->setStyleSheet(
-            "QWidget { background-color: #202020; color: #CCCCCC; font-family: 'Monospace'; }"
-            "h2 { color: #4CAF50; }"
-            "h3 { color: #81C784; }"
-            "QTableWidget { background-color: #2C2C2C; gridline-color: #404040; color: #CCCCCC; selection-background-color: #4CAF50; selection-color: black; }"
-            "QPushButton { background-color: #4CAF50; color: black; border-radius: 4px; padding: 8px; font-weight: bold; }"
-            "QPushButton:hover { background-color: #66BB6A; }"
-            "QLineEdit, QSpinBox, QGroupBox { background-color: #2C2C2C; border: 1px solid #333333; padding: 6px; color: #CCCCCC; font-size: 14px; }"
-            "QHeaderView::section { background-color: #333333; color: #CCCCCC; }"
-            "QTabWidget::pane { border-top: 2px solid #404040; }"
-            "QTabBar::tab { background: #2C2C2C; color: #CCCCCC; padding: 10px; }"
-            "QTabBar::tab:selected { background: #333333; border-top: 2px solid #4CAF50; }"
-            "QCheckBox { spacing: 5px; padding: 5px; }"
-            "QRadioButton { spacing: 5px; padding: 2px; }"
-            "QListWidget { background-color: #2C2C2C; border: 1px solid #4CAF50; color: #CCCCCC; }"
+            "QWidget { background-color: #121212; color: #E0E0E0; font-family: 'Segoe UI', 'DejaVu Sans', sans-serif; }"
+            "h2 { color: #E0E0E0; }"
+            "h3 { color: #A0A0A0; }"
+            "QLabel { color: #E0E0E0; background: transparent; }"
+            "QTableWidget {"
+            "    background-color: #1E1E1E;"
+            "    border: 1px solid #2C2C2C;"
+            "    border-radius: 10px;"
+            "    gridline-color: #333;"
+            "    color: #E0E0E0;"
+            "    selection-background-color: #2962FF;"
+            "    selection-color: white;"
+            "}"
+            "QTableWidget::item { padding: 8px; }"
+            "QHeaderView::section {"
+            "    background-color: #262626;"
+            "    color: #E0E0E0;"
+            "    border: none;"
+            "    border-bottom: 1px solid #2C2C2C;"
+            "    padding: 8px;"
+            "    font-weight: bold;"
+            "}"
+            "QPushButton {"
+            "    background-color: #0D47A1;"
+            "    color: white;"
+            "    border: 1px solid #093680;"
+            "    border-radius: 8px;"
+            "    padding: 8px 18px;"
+            "    font-size: 13px;"
+            "    font-weight: bold;"
+            "    min-width: 90px;"
+            "    min-height: 36px;"
+            "}"
+            "QPushButton:hover { background-color: #0A3D8F; border-color: #072d6b; }"
+            "QPushButton:pressed { background-color: #0A3D8F; border-color: #062659; }"
+            "QPushButton:disabled { background-color: #455A64; color: #888; border-color: #37474F; }"
+            "QLineEdit, QSpinBox {"
+            "    background-color: #1E1E1E;"
+            "    border: 1px solid #2C2C2C;"
+            "    border-radius: 6px;"
+            "    padding: 6px 12px;"
+            "    color: #E0E0E0;"
+            "    font-size: 14px;"
+            "}"
+            "QLineEdit:focus { border-color: #2962FF; }"
+            "QSpinBox::up-button, QSpinBox::down-button {"
+            "    background-color: #2C2C2C;"
+            "    border: none;"
+            "    width: 20px;"
+            "}"
+            "QSpinBox::up-button:hover, QSpinBox::down-button:hover {"
+            "    background-color: #2962FF;"
+            "}"
+            "QGroupBox {"
+            "    background-color: #1E1E1E;"
+            "    border: 1px solid #2C2C2C;"
+            "    border-radius: 10px;"
+            "    margin-top: 20px;"
+            "    padding: 20px;"
+            "    padding-top: 28px;"
+            "    font-weight: bold;"
+            "}"
+            "QGroupBox::title {"
+            "    subcontrol-origin: margin;"
+            "    subcontrol-position: top left;"
+            "    left: 16px;"
+            "    padding: 0 8px;"
+            "    color: #E0E0E0;"
+            "    background-color: transparent;"
+            "    font-size: 14px;"
+            "}"
+            "QTabWidget::pane {"
+            "    border: 1px solid #2C2C2C;"
+            "    background: #121212;"
+            "}"
+            "QTabBar::tab {"
+            "    background: #1E1E1E;"
+            "    color: #A0A0A0;"
+            "    padding: 8px 16px;"
+            "    border: 1px solid #2C2C2C;"
+            "    border-bottom: none;"
+            "    border-top-left-radius: 6px;"
+            "    border-top-right-radius: 6px;"
+            "}"
+            "QTabBar::tab:selected {"
+            "    background: #2962FF;"
+            "    color: white;"
+            "}"
+            "QTabBar::tab:hover {"
+            "    background: #1A1A2E;"
+            "    color: white;"
+            "}"
+            "QCheckBox { color: #E0E0E0; spacing: 8px; background: transparent; }"
+            "QCheckBox::indicator {"
+            "    width: 20px;"
+            "    height: 20px;"
+            "    border-radius: 4px;"
+            "    border: 2px solid #2C2C2C;"
+            "    background-color: #1E1E1E;"
+            "}"
+            "QCheckBox::indicator:checked {"
+            "    background-color: #2962FF;"
+            "    border-color: #2962FF;"
+            "}"
+            "QRadioButton { color: #E0E0E0; spacing: 5px; padding: 4px; background: transparent; }"
+            "QRadioButton::indicator {"
+            "    width: 18px;"
+            "    height: 18px;"
+            "    border-radius: 9px;"
+            "    border: 2px solid #2C2C2C;"
+            "    background-color: #1E1E1E;"
+            "}"
+            "QRadioButton::indicator:checked {"
+            "    background-color: #2962FF;"
+            "    border-color: #2962FF;"
+            "}"
+            "QListWidget {"
+            "    background-color: #1E1E1E;"
+            "    border: 1px solid #2C2C2C;"
+            "    border-radius: 6px;"
+            "    color: #E0E0E0;"
+            "}"
             "QListWidget::item { padding: 5px; }"
-            "QListWidget::item:selected { background-color: #4CAF50; color: black; }"
+            "QListWidget::item:selected { background-color: #2962FF; color: white; }"
+            "QTextEdit {"
+            "    background-color: #1E1E1E;"
+            "    border: 1px solid #2C2C2C;"
+            "    border-radius: 6px;"
+            "    color: #E0E0E0;"
+            "    padding: 8px;"
+            "    font-family: monospace;"
+            "}"
+            "QProgressBar {"
+            "    background-color: #1E1E1E;"
+            "    border: 1px solid #2C2C2C;"
+            "    border-radius: 4px;"
+            "    text-align: center;"
+            "    color: white;"
+            "    height: 24px;"
+            "}"
+            "QProgressBar::chunk {"
+            "    background-color: #2962FF;"
+            "    border-radius: 3px;"
+            "}"
+            "QScrollArea { border: none; background: transparent; }"
+            "QScrollBar:vertical { background: #121212; width: 10px; }"
+            "QScrollBar::handle:vertical {"
+            "    background: #2C2C2C;"
+            "    border-radius: 5px;"
+            "    min-height: 20px;"
+            "}"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+            "QScrollBar:horizontal { background: #121212; height: 10px; }"
+            "QScrollBar::handle:horizontal {"
+            "    background: #2C2C2C;"
+            "    border-radius: 5px;"
+            "    min-width: 20px;"
+            "}"
+            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }"
+            "QMessageBox { min-width: 520px; }"
+            "QMessageBox QLabel { min-width: 480px; min-height: 60px; }"
             "QPushButton#searchNextBtn, QPushButton#searchPrevBtn { min-width: 50px; padding: 5px; }"
         );
         searchNextBtn->setObjectName("searchNextBtn");
@@ -2085,7 +3707,7 @@ void PasswordApp::highlightCurrentResult(int direction) {
 
     int currentRow = searchResultsRows[currentResultIndex];
 
-    QColor highlightColor("#4CAF50");
+    QColor highlightColor("#2962FF");
 
     for (int col = 0; col < vaultTable->columnCount(); ++col) {
         QTableWidgetItem *item = vaultTable->item(currentRow, col);
@@ -2111,8 +3733,9 @@ int main(int argc, char *argv[]) {
     
     QApplication a(argc, argv);
     
-    // === App-wide stylesheet for consistent UI spacing (v1.1) ===
-    a.setStyleSheet("QGroupBox { font-weight: bold; } QRadioButton { padding: 4px; }");
+    // === App-wide stylesheet for consistent UI spacing (v1.2 - Autobahn Defender theme) ===
+    a.setStyleSheet("QGroupBox { font-weight: bold; } QRadioButton { padding: 4px; }"
+                    "QMessageBox { background-color: #121212; color: #E0E0E0; }");
     
     // === PASSMANAGER_SCALE Environment Variable Override (v1.1) ===
     // Allows manual scaling override for displays that don't auto-detect correctly

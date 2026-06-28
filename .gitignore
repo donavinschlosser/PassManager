@@ -1,29 +1,36 @@
-# Compiled binary/executable
-PassManager
-
-# Compiled .deb package
-*.deb
-
-# Debian packaging build/temp files
-debian/*.debhelper
-debian/files
-debian/PassManager.substvars
-debian/tmp/
-debian/*.log
-
-# Qt build artifacts
+# Build artifacts
+build/
 *.o
 *.moc
-moc_*.cpp
 moc_predefs.h
+Makefile
+.qmake.stash
+PassManager
 
-# AppImage build files
-PassManager.AppDir/
-appimagetool
-build-appimage.sh
-pkg-build/
+# Debian build artifacts
+debian/passmanager/
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/*.substvars
+*.deb
+*.buildinfo
+*.changes
+*.ddeb
+
+# AppImage artifacts
 *.AppImage
+AppDir/
 
-# Build documentation
-BUILD_COMMANDS.md
+# Runtime data (should never be committed)
+vault.dat
+vault_config.dat
+totp.dat
+backups/
 
+# IDE/editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

@@ -1,3 +1,26 @@
+passmanager (1.2-1) UNRELEASED; urgency=high
+
+  * PassManager v1.2 - Performance & Reliability Release
+  * CRITICAL FIX: Debounced autosave (2s delay) - no more re-encrypting on every keystroke
+  * CRITICAL FIX: blockSignals during table population prevents recursive save triggers
+  * CRITICAL FIX: Transactional vault writes (.tmp + rename) prevent corruption on crash
+  * CRITICAL FIX: Password change verification now correctly parses v1.1 vault format
+  * SECURITY: Fixed EVP_CIPHER_CTX memory leaks on all error paths in encrypt/decrypt
+  * SECURITY: deriveKey now uses proper UTF-8 byte length (fixes non-ASCII passwords)
+  * SECURITY: secureClear of plaintext after vault load and password change
+  * SECURITY: Encryption failure check prevents writing empty vault files
+  * SECURITY: CSV import now handles quoted fields with embedded commas
+  * SECURITY: Save on close ensures no data loss
+  * NEW: 2FA Token Manager tab with TOTP code generation
+  * NEW: QR code image scanning for adding 2FA entries (via zbar)
+  * NEW: Security Score tab with uniqueness, complexity, and brute-force analysis
+  * NEW: Separate backup/restore for passwords (CSV) and 2FA tokens (JSON)
+  * UI: Applied Autobahn Defender dark blue theme for consistent branding
+  * 2FA tokens stored in separate encrypted file (totp.dat)
+  * Official repository: https://codeberg.org/donavinschlosser/PassManager
+
+ -- Donavin Schlosser <donavinschlosser@live.com>  Sat, 28 Jun 2026 06:30:00 -0500
+
 passmanager (1.1-1) UNRELEASED; urgency=high
 
   * PassManager v1.1 - Security & High-DPI Release
