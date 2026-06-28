@@ -2,7 +2,7 @@
 
 ![PassManager Logo](PassManagerIcon.png)
 
-**PassManager** is a native, offline, and encrypted password management solution designed for Linux distributions like ZorinOS, Ubuntu, Debian, and Arch Linux. It provides a simple, dedicated application for generating and securely storing your sensitive credentials, managing 2FA tokens, and analyzing your password security.
+**PassManager** is a native, offline, and encrypted password management solution for **Windows and Linux**. It provides a simple, dedicated application for generating and securely storing your sensitive credentials, managing 2FA tokens, and analyzing your password security — all without ever connecting to the internet.
 
 ---
 
@@ -24,7 +24,7 @@
 
 ## What's New in v1.2
 
-This release fixes the critical performance issue that made editing passwords slow, adds 2FA token management, a security score analyzer, and separate backup/restore for passwords and 2FA tokens.
+This release fixes the critical performance issue that made editing passwords slow, adds 2FA token management, a security score analyzer, separate backup/restore for passwords and 2FA tokens, and now includes a **Windows installer**.
 
 ### Critical Fixes
 - **Debounced Autosave** — Vault no longer re-encrypts on every keystroke. Edits are batched with a 2-second debounce timer.
@@ -34,11 +34,12 @@ This release fixes the critical performance issue that made editing passwords sl
 - **UTF-8 Key Derivation** — PBKDF2 now uses correct byte count for non-ASCII passwords.
 
 ### New Features
-- **2FA Token Manager** — Generate TOTP codes (RFC 6238) for your accounts. Add entries manually or by scanning a QR code image from a file. Codes auto-refresh every second with countdown timers.
+- **2FA Token Manager** — Generate TOTP codes (RFC 6238) for your accounts. Add entries manually or by scanning a QR code image from a file (Linux). Codes auto-refresh every second with countdown timers.
 - **Security Score** — Analyze your vault's security. Scores are broken down by uniqueness (no reused passwords), complexity (character variety, length), and estimated brute-force time. Educational tips help users understand how to improve.
 - **Separate Backup/Restore** — Export and import passwords as CSV and 2FA tokens as JSON. Two separate files (Passwords.csv and 2FATOKENS.json) so you know what each contains.
 - **Multi-Format 2FA Import/Export** — Compatible with Ente Auth, Aegis, and PassManager JSON formats.
-- **Multi-Language Word Lists** — Preloaded word lists for Spanish, German, French, Tagalog, Swedish, and Italian (English is the default).
+- **Multi-Language Word Lists** — Preloaded word lists for Spanish, German, French, Tagalog, Swedish, and Italian (English is the default). Users can import their own word lists and mix and match languages.
+- **Windows Support** — Native Windows build with NSIS installer. PassManager now runs on Windows 10/11 (64-bit) alongside Linux.
 
 ### UI
 - **Autobahn Defender Theme** — Dark blue theme matching Autobahn Defender for consistent branding.
@@ -58,7 +59,21 @@ This release fixes the critical performance issue that made editing passwords sl
 
 ## Installation
 
-### Option 1: Debian Package (.deb)
+### Windows
+
+**Download** the `PassManager-Setup-v1.2.exe` installer from the [Releases page](https://codeberg.org/donavinschlosser/PassManager/releases).
+
+1. Run `PassManager-Setup-v1.2.exe`.
+2. Follow the installation wizard.
+3. PassManager will be available in your Start Menu and on your Desktop.
+
+The installer bundles all required libraries (Qt6, OpenSSL) — no additional dependencies needed. The application is fully portable within its install directory.
+
+**Note:** On Windows, QR code image scanning for 2FA entries is not available (the zbar library has no prebuilt Windows DLL). You can still add 2FA entries by pasting the secret key or otpauth:// URI manually using the "Add Manually" button.
+
+### Linux
+
+#### Option 1: Debian Package (.deb)
 
 **Download** the `.deb` file from the [Releases page](https://codeberg.org/donavinschlosser/PassManager/releases).
 
@@ -71,7 +86,7 @@ Dependencies will be pulled in automatically: `libqt6widgets6`, `libssl3`, `libz
 
 After installation, search for "PassManager" in your desktop environment's menu.
 
-### Option 2: AppImage (via Gear Lever)
+#### Option 2: AppImage (via Gear Lever)
 
 **Download** the `PassManager-v1.2-x86_64.AppImage` file from the [Releases page](https://codeberg.org/donavinschlosser/PassManager/releases).
 
@@ -94,7 +109,7 @@ chmod +x PassManager-v1.2-x86_64.AppImage
 
 The AppImage bundles all required libraries (OpenSSL, zbar, qrencode, Qt6 plugins) and runs on any modern x86_64 Linux distribution without installation.
 
-### Option 3: Compiling from Source (Arch Linux and others)
+#### Option 3: Compiling from Source (Arch Linux and others)
 
 #### Prerequisites
 
@@ -142,11 +157,13 @@ There is no official AUR package yet. To use PassManager on Arch, compile from s
 
 - **Offline Security:** Stores all data locally, never connects to the internet.
 - **Encrypted Vault:** AES-256 encryption with PBKDF2 (600K iterations) and HMAC-SHA256 integrity.
-- **2FA Token Manager:** TOTP code generation with QR code image scanning.
+- **2FA Token Manager:** TOTP code generation with QR code image scanning (Linux).
 - **Security Score:** Analyze password uniqueness, complexity, and brute-force resistance.
 - **Secure Generation:** Character passwords and memorable passphrases with multi-language support.
+- **Multi-Language Passphrases:** Preloaded word lists for English, Spanish, German, French, Tagalog, Swedish, and Italian. Import your own word lists and mix languages for stronger, unique passphrases.
 - **Multi-Format 2FA Compatibility:** Import/export 2FA tokens in Ente Auth, Aegis, or PassManager JSON format.
 - **Separate Backups:** Export/import passwords (CSV) and 2FA tokens (JSON) independently.
+- **Cross-Platform:** Native builds for Windows 10/11 (64-bit) and Linux (x86_64).
 - **Native Feel:** Developed using Qt6 for a responsive desktop experience.
 
 ---
@@ -155,7 +172,7 @@ There is no official AUR package yet. To use PassManager on Arch, compile from s
 
 ### 2FA Tokens
 1. Go to the "2FA Tokens" tab
-2. Click "+ Add Manually" to enter a secret key, or "Scan QR from Image" to open a QR code screenshot
+2. Click "+ Add Manually" to enter a secret key, or "Scan QR from Image" to open a QR code screenshot (Linux only)
 3. Codes generate automatically and refresh every second
 4. Double-click a code to copy it to clipboard (auto-clears in 30s)
 
@@ -174,6 +191,8 @@ There is no official AUR package yet. To use PassManager on Arch, compile from s
 
 ## File Locations
 
+### Linux
+
 | File | Location |
 |------|----------|
 | Binary | `/usr/bin/PassManager` |
@@ -184,6 +203,17 @@ There is no official AUR package yet. To use PassManager on Arch, compile from s
 | User Word Lists | `~/.config/PassManager/wordlists/` |
 | Encrypted Password Vault | `~/PassManager/vault.dat` |
 | Encrypted 2FA Tokens | `~/PassManager/totp.dat` |
+
+### Windows
+
+| File | Location |
+|------|----------|
+| Binary | `C:\Program Files\PassManager\PassManager.exe` |
+| Word List | `C:\Program Files\PassManager\words.txt` |
+| Word Lists | `C:\Program Files\PassManager\wordlists\` |
+| User Word Lists | `%APPDATA%\PassManager\wordlists\` |
+| Encrypted Password Vault | `C:\Users\<username>\PassManager\vault.dat` |
+| Encrypted 2FA Tokens | `C:\Users\<username>\PassManager\totp.dat` |
 
 ---
 
@@ -211,5 +241,6 @@ There is no official AUR package yet. To use PassManager on Arch, compile from s
 **[Releases page](https://codeberg.org/donavinschlosser/PassManager/releases)**
 
 Available downloads:
+- `PassManager-Setup-v1.2.exe` — Windows installer (Windows 10/11 64-bit)
 - `passmanager_1.2-1_amd64.deb` — Debian/Ubuntu/Mint package
 - `PassManager-v1.2-x86_64.AppImage` — Universal Linux AppImage
