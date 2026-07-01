@@ -1,8 +1,12 @@
+<div align="center">
+
+<img src="Screenshots/PassMan Promo.png" alt="PassManager - Secure. Private. Your Passwords." width="100%">
+
 # PassManager: Simple, Secure Password Vault with 2FA Support
 
-![PassManager Logo](PassManagerIcon.png)
-
 **PassManager** is a native, offline, and encrypted password management solution for **Windows and Linux**. It provides a simple, dedicated application for generating and securely storing your sensitive credentials, managing 2FA tokens, and analyzing your password security — all without ever connecting to the internet.
+
+</div>
 
 ---
 
