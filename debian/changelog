@@ -1,3 +1,20 @@
+passmanager (1.2.1-1) UNRELEASED; urgency=medium
+
+  * PassManager v1.2.1 - 2FA Search, Categories & Update Checker
+  * NEW: 2FA Token Search - Filter tokens by issuer or label in real-time
+  * NEW: 2FA Categories - Organize tokens into custom categories
+  * NEW: Drag-and-drop reordering of 2FA tokens
+  * NEW: Update checker button on About page (checks Codeberg releases API)
+  * NEW: Download .deb, .AppImage, or .exe updates directly from the app
+  * FIX: 2FA button layout - split into two rows to prevent squishing on small screens
+  * FIX: Password generator minimum length corrected from 8 to 12 (matches security policy)
+  * Categories stored in separate encrypted file (totp_categories.dat)
+  * PassManager JSON export/import now includes category field
+  * Backward compatible with v1.2 TOTP entries (auto-pads with empty category)
+  * Official repository: https://codeberg.org/donavinschlosser/PassManager
+
+ -- Donavin Schlosser <donavinschlosser@live.com>  Sun, 06 Jul 2026 10:48:00 -0500
+
 passmanager (1.2-1) UNRELEASED; urgency=high
 
   * PassManager v1.2 - Performance & Reliability Release

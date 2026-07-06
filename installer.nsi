@@ -1,8 +1,8 @@
-; PassManager Windows Installer v1.2
+; PassManager Windows Installer v1.2.1
 ; NSIS script
 
 !define APPNAME "PassManager"
-!define APPVERSION "1.2"
+!define APPVERSION "1.2.1"
 !define APPNAMEANDVERSION "${APPNAME} ${APPVERSION}"
 !define APPPUBLISHER "Donavin Schlosser"
 !define APPURL "https://codeberg.org/donavinschlosser/PassManager"
@@ -10,7 +10,7 @@
 
 Name "${APPNAMEANDVERSION}"
 BrandingText "${APPNAMEANDVERSION}"
-OutFile "C:\Build\PassManager-Setup-v1.2.exe"
+OutFile "C:\Build\PassManager-Setup-v1.2.1.exe"
 InstallDir "$PROGRAMFILES64\PassManager"
 InstallDirRegKey HKLM "Software\${APPNAME}" "Install_Dir"
 RequestExecutionLevel admin

@@ -1,4 +1,4 @@
-QT       += core gui widgets
+QT       += core gui widgets network
 
 target.path = /usr/bin
 target.files = PassManager
@@ -33,8 +33,7 @@ SOURCES += main.cpp
 
 CONFIG += release c++17
 
-# Version 1.2 - Performance & Reliability Release
-# Debounced autosave, transactional writes, Autobahn Defender theme
-# Memory leak fixes, CSV parser, password change verification fix
+# Version 1.2.1 - 2FA Search, Categories & Update Checker
+# Search bar, category management, drag-and-drop reordering, Codeberg update check
 
 ICON = PassManagerIcon.png

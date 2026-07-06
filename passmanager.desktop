@@ -1,5 +1,5 @@
 [Desktop Entry]
-Version=1.2
+Version=1.2.1
 Name=PassManager
 Comment=Encrypted password manager with 2FA token support, security scoring, and multi-language passphrase generation.
 Exec=/usr/bin/PassManager

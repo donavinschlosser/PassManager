@@ -1,4 +1,4 @@
-QT       += core gui widgets
+QT       += core gui widgets network
 
 TARGET = PassManager
 TEMPLATE = app
@@ -6,7 +6,8 @@ CONFIG += release c++17
 
 SOURCES += main.cpp
 
-# Version 1.2 - Windows Build
+# Version 1.2.1 - Windows Build
+# Added network module for Codeberg update checker
 
 RC_ICONS = PassManagerIcon.ico
 

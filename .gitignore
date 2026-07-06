@@ -33,4 +33,5 @@ backups/
 .idea/
 *.swp
 *.swo
-*~
+*~main.cpp.linux-backup
+PassManager_windows.pro

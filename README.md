@@ -26,6 +26,25 @@
 
 ---
 
+## What's New in v1.2.1
+
+This release adds search and category organization for 2FA tokens, drag-and-drop reordering, and a built-in update checker that checks Codeberg for new versions.
+
+### New Features
+- **2FA Token Search** — Filter tokens by issuer or label in real-time. Find the token you need instantly.
+- **2FA Categories** — Create custom categories to organize your 2FA tokens. Assign, filter, and manage categories. Categories are stored in a separate encrypted file.
+- **Drag-and-Drop Reordering** — Drag rows in the 2FA token table to rearrange them. Order is saved and persists across sessions.
+- **Update Checker** — Check for new versions directly from the About page. Queries the Codeberg releases API, shows changelogs, and can download .deb, .AppImage, or .exe updates with a progress bar.
+
+### Fixes
+- **2FA Button Layout** — Buttons split into two rows with smaller text to prevent squishing on smaller windows.
+- **Password Generator Minimum** — Minimum length corrected from 8 to 12 characters to match the app's security policy. Previously users could set 8 characters even though the UI implied a minimum of 16.
+
+### Backward Compatibility
+- Existing v1.2 TOTP entries are automatically loaded with an empty category field.
+- PassManager JSON export/import now includes the category field.
+- Ente Auth and Aegis export formats unchanged.
+
 ## What's New in v1.2
 
 This release fixes the critical performance issue that made editing passwords slow, adds 2FA token management, a security score analyzer, separate backup/restore for passwords and 2FA tokens, and now includes a **Windows installer**.
@@ -240,11 +259,11 @@ There is no official AUR package yet. To use PassManager on Arch, compile from s
 **Email:** donavinschlosser@live.com  
 **Repository:** https://codeberg.org/donavinschlosser/PassManager
 
-## Version 1.2 Downloads
+## Version 1.2.1 Downloads
 
 **[Releases page](https://codeberg.org/donavinschlosser/PassManager/releases)**
 
 Available downloads:
-- `PassManager-Setup-v1.2.exe` — Windows installer (Windows 10/11 64-bit)
-- `passmanager_1.2-1_amd64.deb` — Debian/Ubuntu/Mint package
-- `PassManager-v1.2-x86_64.AppImage` — Universal Linux AppImage
+- `PassManager-Setup-v1.2.1.exe` — Windows installer (Windows 10/11 64-bit)
+- `passmanager_1.2.1-1_amd64.deb` — Debian/Ubuntu/Mint package
+- `PassManager-v1.2.1-x86_64.AppImage` — Universal Linux AppImage

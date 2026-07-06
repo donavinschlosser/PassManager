@@ -1,5 +1,11 @@
 /**
- * PassManager v1.2 - Secure Password & Passphrase Generator with Encrypted Vault
+ * PassManager v1.2.1 - Secure Password & Passphrase Generator with Encrypted Vault
+ * 
+ * New in v1.2.1 (2FA Search, Categories & Update Checker):
+ * - NEW: Search bar for 2FA tokens (filter by issuer or label)
+ * - NEW: Categories for organizing 2FA tokens (assign, filter, and manage)
+ * - NEW: Drag-and-drop reordering of 2FA tokens
+ * - NEW: Update checker button on About page (checks Codeberg releases)
  * 
  * New in v1.2 (Performance & Reliability Update):
  * - CRITICAL FIX: Debounced autosave (2s delay) - no more re-encrypting on every keystroke
@@ -101,14 +107,28 @@
 #include <QRegularExpression>          // Already included, but needed for JSON import parsing
 #include <QUuid>                     // v1.2: For generating UUIDs in Aegis export format
 #include <QInputDialog>             // v1.2: For format selection dialog in 2FA export
+#include <QNetworkAccessManager>    // v1.2.1: For update checker
+#include <QNetworkRequest>          // v1.2.1: For update checker
+#include <QNetworkReply>            // v1.2.1: For update checker
+#include <QJsonDocument>            // v1.2.1: For parsing Codeberg API response
+#include <QJsonObject>              // v1.2.1: For parsing Codeberg API response
+#include <QJsonArray>               // v1.2.1: For parsing Codeberg API response
+#include <QDropEvent>               // v1.2.1: For drag-and-drop reordering
+#include <QMimeData>                // v1.2.1: For drag-and-drop reordering
+#include <QDesktopServices>         // v1.2.1: For opening URLs in browser
+#include <QProgressDialog>          // v1.2.1: For download progress dialog
 
 // v1.2: TOTP support - HMAC-SHA1 based time-based one-time passwords
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
-// v1.2: QR code scanning via zbar
+// v1.2: QR code scanning via zbar (Linux only - not available on Windows)
+#ifndef Q_OS_WIN
 #include <zbar.h>
-// v1.2: QR code generation for display
+#endif
+// v1.2: QR code generation for display (Linux only - not available on Windows)
+#ifndef Q_OS_WIN
 #include <qrencode.h>
+#endif
 
 // --- OPENSSL HEADERS ---
 #include <openssl/evp.h>
@@ -138,8 +158,8 @@ const QString VAULT_FILENAME = VAULT_DIR + "/vault.dat";
 const QString CONFIG_FILENAME = VAULT_DIR + "/vault_config.dat";
 const QString VAULT_BACKUP_DIR = VAULT_DIR + "/backups";
 
-// --- VERSION 1.2 ---
-const QString APP_VERSION = "1.2";
+// --- VERSION 1.2.1 ---
+const QString APP_VERSION = "1.2.1";
 const QString DEVELOPER_NAME = "Donavin Schlosser";
 const QString DEVELOPER_EMAIL = "Donavinschlosser@live.com";
 
@@ -147,8 +167,20 @@ const QString DEVELOPER_EMAIL = "Donavinschlosser@live.com";
 const QString APP_NAME = "PassManager";
 const QString APP_DESCRIPTION = "A simple, offline, and encrypted password manager featuring secure password and passphrase generation with multi-language word list support.";
 
-// --- DATA PATHS ---
+// v1.2.1: Codeberg API for update checking
+const QString CODEBERG_API_URL = "https://codeberg.org/api/v1/repos/donavinschlosser/PassManager/releases/latest";
+const QString CODEBERG_RELEASES_URL = "https://codeberg.org/donavinschlosser/PassManager/releases";
+
+// --- DATA PATHS (v1.2.1: Cross-platform) ---
+#ifdef Q_OS_WIN
+// Windows: Look for words.txt in the application directory (where NSIS installs it)
+const QString DICTIONARY_PATH = QDir::currentPath() + "/words.txt";
+const QString SYSTEM_WORDLIST_DIR = QDir::currentPath() + "/wordlists/";
+#else
+// Linux: System-wide installation paths
 const QString DICTIONARY_PATH = "/usr/share/passmanager/words.txt";
+const QString SYSTEM_WORDLIST_DIR = "/usr/share/passmanager/wordlists/";
+#endif
 const QString USER_WORDLISTS_DIR = QDir::homePath() + "/.config/PassManager/wordlists/";
 
 #ifdef AES_BLOCK_SIZE
@@ -399,7 +431,16 @@ TOTPEntry parseOtpAuthURI(const QString& uri) {
     return entry;
 }
 
-// v1.2: Scan a QR code from an image file using zbar
+// v1.2: Scan a QR code from an image file using zbar (Linux only)
+// v1.2.1: Windows stub - QR scanning not available (zbar not available on Windows)
+#ifdef Q_OS_WIN
+QString scanQRCodeFromFile(const QString& filePath) {
+    Q_UNUSED(filePath)
+    // Windows: zbar library not available - return empty string
+    // Users can still add 2FA entries manually by pasting the secret key
+    return "";
+}
+#else
 QString scanQRCodeFromFile(const QString& filePath) {
     QImage image(filePath);
     if (image.isNull()) return "";
@@ -452,6 +493,7 @@ QString scanQRCodeFromFile(const QString& filePath) {
     if (allocated) delete[] rawData;
     return decodedText;
 }
+#endif // Q_OS_WIN
 
 
 // --- 2. MASTER LOGIN DIALOG ---
@@ -792,6 +834,10 @@ public:
         // v1.2: Use new application icon
         setWindowIcon(QIcon("PassManagerIcon.png"));
         
+        // v1.2.1: Initialize network manager for update checking
+        networkManager = new QNetworkAccessManager(this);
+        connect(networkManager, &QNetworkAccessManager::finished, this, &PasswordApp::handleUpdateReply);
+        
         // v1.1: Ensure vault directory exists in home folder
         ensureVaultDirectory();
         
@@ -828,6 +874,7 @@ public:
         saveColumnWidths();
         saveVaultEncrypted();  // Ensure vault is saved before closing
         saveTOTPEntries();     // v1.2: Save 2FA entries before closing
+        saveTOTPCategories();  // v1.2.1: Save 2FA categories before closing
         QWidget::closeEvent(event);
     }
 
@@ -851,6 +898,21 @@ private:
     QTimer *totpRefreshTimer;
     QLabel *totpStatusLabel;
     
+    // v1.2.1: TOTP search and category filtering
+    QLineEdit *totpSearchField;
+    QComboBox *totpCategoryFilter;
+    QString totpCurrentSearchText;
+    QString totpCurrentCategoryFilter;
+    
+    // v1.2.1: TOTP categories list
+    QStringList totpCategories;
+    QString totpCategoriesFilename;
+    
+    // v1.2.1: Update checker
+    QNetworkAccessManager *networkManager;
+    QString pendingDownloadUrl;
+    QString pendingDownloadDest;
+    
     // v1.2: Security Score tab
     QLabel *scoreOverallLabel;
     QProgressBar *scoreOverallBar;
@@ -862,7 +924,7 @@ private:
     QPushButton *scoreRefreshBtn;
     
     // v1.2: 2FA data storage (stored encrypted in vault)
-    // Each entry: issuer|label|secret|period|digits
+    // Each entry: issuer|label|secret|period|digits|category (v1.2.1: category added)
     QList<QStringList> totpEntries;
     
     // v1.2: 2FA file paths (separate from password vault)
@@ -1037,7 +1099,8 @@ private:
         
         // v1.2: Copy pre-loaded multi-language word lists from system directory
         // English is the only one checked by default; others are available but unchecked
-        QDir systemWordlistDir("/usr/share/passmanager/wordlists/");
+        // v1.2.1: Cross-platform system wordlist directory
+        QDir systemWordlistDir(SYSTEM_WORDLIST_DIR);
         if (systemWordlistDir.exists()) {
             QStringList filters;
             filters << "*.txt";
@@ -1046,7 +1109,7 @@ private:
             for (const QString &fileName : files) {
                 QString userPath = USER_WORDLISTS_DIR + fileName;
                 if (!QFile::exists(userPath)) {
-                    QFile::copy("/usr/share/passmanager/wordlists/" + fileName, userPath);
+                    QFile::copy(SYSTEM_WORDLIST_DIR + fileName, userPath);
                 }
             }
         }
@@ -1573,11 +1636,11 @@ private:
         QVBoxLayout *charLayout = new QVBoxLayout(charGenWidget);
         QHBoxLayout *charControlsLayout = new QHBoxLayout();
         
-        // v1.2: Minimum 8 characters (allows shorter passwords if user chooses), default 12
+        // v1.2.1: Minimum 12 characters (security policy), default 16, max 45
         charLengthSpin = new QSpinBox();
-        charLengthSpin->setRange(8, 45); 
+        charLengthSpin->setRange(12, 45); 
         charLengthSpin->setValue(16);
-        charLengthSpin->setToolTip("Password length (8-45 characters)");
+        charLengthSpin->setToolTip("Password length (12-45 characters)");
         
         // v1.2: Add entropy display for generated passwords
         QLabel *entropyLabel = new QLabel("Entropy: ~0 bits");
@@ -1778,8 +1841,12 @@ private:
         QLabel *iconLabel = new QLabel();
         QPixmap iconPixmap("PassManagerIcon.png");
         if (iconPixmap.isNull()) {
-            // Try system path
+            // v1.2.1: Try platform-specific system paths
+#ifdef Q_OS_WIN
+            iconPixmap.load(QDir::currentPath() + "/PassManagerIcon.png");
+#else
             iconPixmap.load("/usr/share/icons/hicolor/512x512/apps/passmanager.png");
+#endif
         }
         if (!iconPixmap.isNull()) {
             iconPixmap = iconPixmap.scaled(128, 128, Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -1798,10 +1865,17 @@ private:
         layout->addSpacing(10);
         
         // v1.2: Updated changelog
-        QLabel *changelogHeader = new QLabel("<h3>What's New in v1.2</h3>");
+        QLabel *changelogHeader = new QLabel("<h3>What's New in v1.2.1</h3>");
         layout->addWidget(changelogHeader);
         
         QString changelog = QString(
+            "<ul>"
+            "<li><b>NEW: 2FA Token Search</b> - Filter tokens by issuer or label in real-time</li>"
+            "<li><b>NEW: 2FA Categories</b> - Organize tokens into custom categories for easy browsing</li>"
+            "<li><b>NEW: Drag-and-Drop Reordering</b> - Drag rows to rearrange your 2FA tokens</li>"
+            "<li><b>NEW: Update Checker</b> - Check for new versions from the About page (Codeberg releases)</li>"
+            "</ul>"
+            "<h3>What's New in v1.2</h3>"
             "<ul>"
             "<li><b>CRITICAL FIX: Debounced autosave</b> - No more freezing on every keystroke!</li>"
             "<li><b>CRITICAL FIX: Transactional vault writes</b> - Prevents corruption on crash</li>"
@@ -1851,7 +1925,28 @@ private:
         appInfoLabel->setTextInteractionFlags(Qt::TextBrowserInteraction);
         appInfoLabel->setOpenExternalLinks(true);
         layout->addWidget(appInfoLabel);
-
+        
+        // v1.2.1: Check for Updates button
+        layout->addSpacing(10);
+        QPushButton *updateBtn = new QPushButton("Check for Updates");
+        updateBtn->setStyleSheet(
+            "QPushButton { background-color: #0D47A1; color: white; padding: 8px 18px; "
+            "border: 1px solid #093680; border-radius: 8px; font-weight: bold; min-height: 36px; }"
+            "QPushButton:hover { background-color: #0A3D8F; }"
+        );
+        updateBtn->setToolTip("Check Codeberg for a newer version of PassManager");
+        layout->addWidget(updateBtn);
+        
+        connect(updateBtn, &QPushButton::clicked, this, [this]() {
+            checkForUpdates();
+        });
+        
+        // v1.2.1: Update status label (for showing check results)
+        QLabel *updateStatusLabel = new QLabel("");
+        updateStatusLabel->setStyleSheet("QLabel { color: #A0A0A0; font-size: 10pt; background: transparent; }");
+        updateStatusLabel->setObjectName("updateStatusLabel");
+        layout->addWidget(updateStatusLabel);
+        
         QLabel *systemHeader = new QLabel("<h3>System Information</h3>");
         layout->addWidget(systemHeader);
 
@@ -2419,18 +2514,53 @@ private slots:
         mainLayout->addWidget(headerLabel);
         
         QLabel *descLabel = new QLabel("Store and generate time-based one-time passwords (TOTP). "
-                                       "Add entries manually or by scanning a QR code image from a file.");
+                                       "Add entries manually or by scanning a QR code image from a file. "
+                                       "Search, categorize, and drag rows to reorder.");
         descLabel->setWordWrap(true);
         descLabel->setStyleSheet("QLabel { color: #A0A0A0; font-size: 11pt; background: transparent; }");
         mainLayout->addWidget(descLabel);
         
-        // Button row
+        // v1.2.1: Search bar and category filter row
+        QHBoxLayout *searchLayout = new QHBoxLayout();
+        searchLayout->setSpacing(6);
+        QLabel *searchLabel = new QLabel("Search:");
+        searchLabel->setStyleSheet("QLabel { font-size: 9pt; background: transparent; }");
+        totpSearchField = new QLineEdit();
+        totpSearchField->setPlaceholderText("Filter by issuer or label...");
+        totpSearchField->setClearButtonEnabled(true);
+        totpSearchField->setStyleSheet("QLineEdit { font-size: 9pt; }");
+        
+        QLabel *catFilterLabel = new QLabel("Category:");
+        catFilterLabel->setStyleSheet("QLabel { font-size: 9pt; background: transparent; }");
+        totpCategoryFilter = new QComboBox();
+        totpCategoryFilter->addItem("All", "");
+        totpCategoryFilter->setMinimumWidth(120);
+        totpCategoryFilter->setStyleSheet("QComboBox { font-size: 9pt; }");
+        
+        searchLayout->addWidget(searchLabel);
+        searchLayout->addWidget(totpSearchField, 1);
+        searchLayout->addSpacing(10);
+        searchLayout->addWidget(catFilterLabel);
+        searchLayout->addWidget(totpCategoryFilter);
+        mainLayout->addLayout(searchLayout);
+        
+        // v1.2.1: Button row 1 - token management (split into two rows to prevent squishing)
         QHBoxLayout *btnLayout = new QHBoxLayout();
-        QPushButton *addManualBtn = new QPushButton("+ Add Manually");
-        QPushButton *addQRBtn = new QPushButton("Scan QR from Image");
-        QPushButton *deleteBtn = new QPushButton("- Delete Selected");
+        btnLayout->setSpacing(4);
+        QPushButton *addManualBtn = new QPushButton("+ Add");
+        QPushButton *addQRBtn = new QPushButton("Scan QR");
+        QPushButton *deleteBtn = new QPushButton("- Delete");
         addManualBtn->setToolTip("Add a 2FA entry by typing the secret key manually");
         addQRBtn->setToolTip("Open a QR code image file to scan the otpauth:// URI");
+        deleteBtn->setToolTip("Delete the selected 2FA entry");
+        
+        // v1.2.1: Smaller font and padding for TOTP buttons to prevent squishing
+        QString totpBtnStyle =
+            "QPushButton { padding: 4px 8px; font-size: 9pt; "
+            "border: 1px solid #093680; border-radius: 6px; min-height: 28px; }";
+        addManualBtn->setStyleSheet(totpBtnStyle);
+        addQRBtn->setStyleSheet(totpBtnStyle);
+        deleteBtn->setStyleSheet(totpBtnStyle);
         
         btnLayout->addWidget(addManualBtn);
         btnLayout->addWidget(addQRBtn);
@@ -2438,17 +2568,45 @@ private slots:
         btnLayout->addStretch();
         mainLayout->addLayout(btnLayout);
         
-        // TOTP table: Issuer | Label | Current Code | Period | Countdown
-        totpTable = new QTableWidget(0, 5);
-        totpTable->setHorizontalHeaderLabels({"Issuer", "Label", "Current Code", "Period", "Time Left"});
+        // v1.2.1: Button row 2 - category management
+        QHBoxLayout *catBtnLayout = new QHBoxLayout();
+        catBtnLayout->setSpacing(4);
+        QPushButton *assignCatBtn = new QPushButton("Set Category");
+        QPushButton *addCatBtn = new QPushButton("+ Category");
+        QPushButton *removeCatBtn = new QPushButton("- Category");
+        assignCatBtn->setToolTip("Assign a category to the selected token");
+        addCatBtn->setToolTip("Create a new category for organizing tokens");
+        removeCatBtn->setToolTip("Remove a category (tokens will become uncategorized)");
+        
+        assignCatBtn->setStyleSheet(totpBtnStyle);
+        addCatBtn->setStyleSheet(totpBtnStyle);
+        removeCatBtn->setStyleSheet(totpBtnStyle);
+        
+        catBtnLayout->addWidget(assignCatBtn);
+        catBtnLayout->addWidget(addCatBtn);
+        catBtnLayout->addWidget(removeCatBtn);
+        catBtnLayout->addStretch();
+        mainLayout->addLayout(catBtnLayout);
+        
+        // v1.2.1: TOTP table with 6 columns (added Category)
+        totpTable = new QTableWidget(0, 6);
+        totpTable->setHorizontalHeaderLabels({"Issuer", "Label", "Current Code", "Period", "Time Left", "Category"});
         totpTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
         totpTable->setSelectionBehavior(QAbstractItemView::SelectRows);
         totpTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
         totpTable->setColumnWidth(2, 150); // Code column wider
+        
+        // v1.2.1: Enable drag-and-drop reordering
+        totpTable->setDragEnabled(true);
+        totpTable->setAcceptDrops(true);
+        totpTable->setDragDropMode(QAbstractItemView::InternalMove);
+        totpTable->setDropIndicatorShown(true);
+        totpTable->setDefaultDropAction(Qt::MoveAction);
+        
         mainLayout->addWidget(totpTable);
         
         // Status label
-        totpStatusLabel = new QLabel("Codes refresh automatically every second.");
+        totpStatusLabel = new QLabel("Codes refresh automatically every second. Drag rows to reorder.");
         totpStatusLabel->setStyleSheet("QLabel { color: #A0A0A0; font-size: 10pt; background: transparent; }");
         mainLayout->addWidget(totpStatusLabel);
         
@@ -2456,9 +2614,20 @@ private slots:
         connect(addManualBtn, &QPushButton::clicked, this, &PasswordApp::addTOTPEntry);
         connect(addQRBtn, &QPushButton::clicked, this, &PasswordApp::addTOTPFromQR);
         connect(deleteBtn, &QPushButton::clicked, this, &PasswordApp::deleteTOTPEntry);
+        connect(assignCatBtn, &QPushButton::clicked, this, &PasswordApp::assignTOTPCategory);
+        connect(addCatBtn, &QPushButton::clicked, this, &PasswordApp::addTOTPCategory);
+        connect(removeCatBtn, &QPushButton::clicked, this, &PasswordApp::removeTOTPCategory);
+        
+        // v1.2.1: Connect search and category filter
+        connect(totpSearchField, &QLineEdit::textChanged, this, &PasswordApp::onTOTPSearchChanged);
+        connect(totpCategoryFilter, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, &PasswordApp::onTOTPCategoryFilterChanged);
         
         // Double-click to copy code
         connect(totpTable, &QTableWidget::cellDoubleClicked, this, &PasswordApp::copyTOTPCode);
+        
+        // v1.2.1: Handle drag-and-drop reordering
+        totpTable->installEventFilter(this);
         
         // Auto-refresh timer (every 1 second)
         totpRefreshTimer = new QTimer(this);
@@ -2466,9 +2635,11 @@ private slots:
         connect(totpRefreshTimer, &QTimer::timeout, this, &PasswordApp::refreshTOTPCodes);
         totpRefreshTimer->start();
         
-        // Load TOTP entries from encrypted storage
+        // Load TOTP entries and categories from encrypted storage
         totpFilename = VAULT_DIR + "/totp.dat";
+        totpCategoriesFilename = VAULT_DIR + "/totp_categories.dat";
         loadTOTPEntries();
+        loadTOTPCategories();
         refreshTOTPCodes();
         
         return totpPage;
@@ -2492,11 +2663,21 @@ private slots:
         digitsSpin->setRange(6, 8);
         digitsSpin->setValue(6);
         
+        // v1.2.1: Category dropdown
+        QComboBox *categoryCombo = new QComboBox();
+        categoryCombo->addItem("(None)", "");
+        for (const QString &cat : totpCategories) {
+            categoryCombo->addItem(cat, cat);
+        }
+        categoryCombo->setEditable(true);
+        categoryCombo->setPlaceholderText("Select or type new category");
+        
         form->addRow("Issuer:", issuerEdit);
         form->addRow("Label:", labelEdit);
         form->addRow("Secret Key:", secretEdit);
         form->addRow("Period (sec):", periodSpin);
         form->addRow("Digits:", digitsSpin);
+        form->addRow("Category:", categoryCombo);
         
         QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         form->addRow(buttons);
@@ -2509,6 +2690,16 @@ private slots:
             QString secret = secretEdit->text().trimmed().replace(" ", "");
             int period = periodSpin->value();
             int digits = digitsSpin->value();
+            // v1.2.1: Get category (typed or selected)
+            QString category = categoryCombo->currentText().trimmed();
+            if (category == "(None)") category = "";
+            
+            // v1.2.1: If a new category was typed, add it to categories list
+            if (!category.isEmpty() && !totpCategories.contains(category)) {
+                totpCategories.append(category);
+                saveTOTPCategories();
+                refreshTOTPCategoryFilter();
+            }
             
             if (secret.isEmpty()) {
                 QMessageBox::critical(this, "Error", "Secret key cannot be empty.");
@@ -2516,7 +2707,7 @@ private slots:
             }
             
             QStringList entry;
-            entry << issuer << label << secret << QString::number(period) << QString::number(digits);
+            entry << issuer << label << secret << QString::number(period) << QString::number(digits) << category;
             totpEntries.append(entry);
             
             // Save encrypted
@@ -2529,6 +2720,16 @@ private slots:
     
     // v1.2: Add TOTP entry from QR code image file
     void addTOTPFromQR() {
+#ifdef Q_OS_WIN
+        QMessageBox::information(this, "QR Scanning Not Available",
+            "QR code scanning is not available on Windows.\n\n"
+            "You can still add 2FA entries manually by:\n"
+            "1. Click '+ Add'\n"
+            "2. Enter the issuer, label, and paste the secret key\n\n"
+            "Most services display the secret key alongside the QR code\n"
+            "when setting up 2FA.");
+        return;
+#else
         QString filePath = QFileDialog::getOpenFileName(this, "Select QR Code Image",
                                                         QDir::homePath(),
                                                         "Images (*.png *.jpg *.jpeg *.bmp *.gif *.tiff)");
@@ -2571,11 +2772,21 @@ private slots:
             digitsSpin->setRange(6, 8);
             digitsSpin->setValue(6);
             
+            // v1.2.1: Category dropdown
+            QComboBox *categoryCombo = new QComboBox();
+            categoryCombo->addItem("(None)", "");
+            for (const QString &cat : totpCategories) {
+                categoryCombo->addItem(cat, cat);
+            }
+            categoryCombo->setEditable(true);
+            categoryCombo->setPlaceholderText("Select or type new category");
+            
             form->addRow("Issuer:", issuerEdit);
             form->addRow("Label:", labelEdit);
             form->addRow("Secret Key:", secretEdit);
             form->addRow("Period (sec):", periodSpin);
             form->addRow("Digits:", digitsSpin);
+            form->addRow("Category:", categoryCombo);
             
             QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
             form->addRow(buttons);
@@ -2583,10 +2794,17 @@ private slots:
             connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
             
             if (dialog.exec() == QDialog::Accepted) {
+                QString category = categoryCombo->currentText().trimmed();
+                if (category == "(None)") category = "";
+                if (!category.isEmpty() && !totpCategories.contains(category)) {
+                    totpCategories.append(category);
+                    saveTOTPCategories();
+                    refreshTOTPCategoryFilter();
+                }
                 QStringList entry;
                 entry << issuerEdit->text().trimmed() << labelEdit->text().trimmed()
                       << decoded.trimmed() << QString::number(periodSpin->value())
-                      << QString::number(digitsSpin->value());
+                      << QString::number(digitsSpin->value()) << category;
                 totpEntries.append(entry);
                 saveTOTPEntries();
                 refreshTOTPCodes();
@@ -2621,11 +2839,21 @@ private slots:
         digitsSpin->setRange(6, 8);
         digitsSpin->setValue(parsed.digits);
         
+        // v1.2.1: Category dropdown
+        QComboBox *categoryCombo = new QComboBox();
+        categoryCombo->addItem("(None)", "");
+        for (const QString &cat : totpCategories) {
+            categoryCombo->addItem(cat, cat);
+        }
+        categoryCombo->setEditable(true);
+        categoryCombo->setPlaceholderText("Select or type new category");
+        
         form->addRow("Issuer:", issuerEdit);
         form->addRow("Label:", labelEdit);
         form->addRow("Secret Key:", secretEdit);
         form->addRow("Period (sec):", periodSpin);
         form->addRow("Digits:", digitsSpin);
+        form->addRow("Category:", categoryCombo);
         
         QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         form->addRow(buttons);
@@ -2633,16 +2861,24 @@ private slots:
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         
         if (dialog.exec() == QDialog::Accepted) {
+            QString category = categoryCombo->currentText().trimmed();
+            if (category == "(None)") category = "";
+            if (!category.isEmpty() && !totpCategories.contains(category)) {
+                totpCategories.append(category);
+                saveTOTPCategories();
+                refreshTOTPCategoryFilter();
+            }
             QStringList entry;
             entry << issuerEdit->text().trimmed() << labelEdit->text().trimmed()
                   << parsed.secret << QString::number(periodSpin->value())
-                  << QString::number(digitsSpin->value());
+                  << QString::number(digitsSpin->value()) << category;
             totpEntries.append(entry);
             saveTOTPEntries();
             refreshTOTPCodes();
             QMessageBox::information(this, "Success", "2FA entry added from QR code!");
         }
     }
+#endif // Q_OS_WIN (addTOTPFromQR function)
     
     // v1.2: Delete selected TOTP entry
     void deleteTOTPEntry() {
@@ -2657,12 +2893,31 @@ private slots:
             QMessageBox::Yes | QMessageBox::No);
         if (reply != QMessageBox::Yes) return;
         
-        int row = selection.first().row();
-        if (row >= 0 && row < totpEntries.size()) {
-            totpEntries.removeAt(row);
+        // v1.2.1: Map visible row to actual totpEntries index via stored row data
+        int visibleRow = selection.first().row();
+        int actualIndex = totpVisibleToActualIndex(visibleRow);
+        if (actualIndex >= 0 && actualIndex < totpEntries.size()) {
+            totpEntries.removeAt(actualIndex);
             saveTOTPEntries();
             refreshTOTPCodes();
         }
+    }
+    
+    // v1.2.1: Map a visible table row to actual totpEntries index (considering search/category filter)
+    int totpVisibleToActualIndex(int visibleRow) const {
+        if (totpCurrentSearchText.isEmpty() && totpCurrentCategoryFilter.isEmpty()) {
+            return visibleRow; // No filter, 1:1 mapping
+        }
+        // The row data stored in the hidden Role stores the actual index
+        if (visibleRow >= 0 && visibleRow < totpTable->rowCount()) {
+            QTableWidgetItem *item = totpTable->item(visibleRow, 0);
+            if (item) {
+                bool ok;
+                int idx = item->data(Qt::UserRole).toInt(&ok);
+                if (ok) return idx;
+            }
+        }
+        return -1;
     }
     
     // v1.2: Refresh TOTP codes in the table (called every second)
@@ -2672,12 +2927,16 @@ private slots:
             return;
         }
         
+        // v1.2.1: Get filtered indices
+        QList<int> indices = getFilteredTOTPIndices();
+        
         totpTable->blockSignals(true);
-        totpTable->setRowCount(totpEntries.size());
+        totpTable->setRowCount(indices.size());
         
         qint64 currentTime = QDateTime::currentDateTime().toSecsSinceEpoch();
         
-        for (int i = 0; i < totpEntries.size(); ++i) {
+        for (int row = 0; row < indices.size(); ++row) {
+            int i = indices[row];
             const QStringList &entry = totpEntries[i];
             QString issuer = entry.value(0);
             QString label = entry.value(1);
@@ -2686,14 +2945,18 @@ private slots:
             if (period <= 0) period = 30;
             int digits = entry.value(4).toInt();
             if (digits <= 0) digits = 6;
+            QString category = entry.value(5); // v1.2.1
             
             QString code = generateTOTP(secret, period, digits);
             
             // Time remaining in current period
             int timeLeft = period - (currentTime % period);
             
-            totpTable->setItem(i, 0, new QTableWidgetItem(issuer));
-            totpTable->setItem(i, 1, new QTableWidgetItem(label));
+            QTableWidgetItem *issuerItem = new QTableWidgetItem(issuer);
+            // v1.2.1: Store actual totpEntries index in UserRole for mapping
+            issuerItem->setData(Qt::UserRole, i);
+            totpTable->setItem(row, 0, issuerItem);
+            totpTable->setItem(row, 1, new QTableWidgetItem(label));
             
             QTableWidgetItem *codeItem = new QTableWidgetItem(code);
             codeItem->setTextAlignment(Qt::AlignCenter);
@@ -2702,9 +2965,9 @@ private slots:
             codeFont.setBold(true);
             codeFont.setPointSize(14);
             codeItem->setFont(codeFont);
-            totpTable->setItem(i, 2, codeItem);
+            totpTable->setItem(row, 2, codeItem);
             
-            totpTable->setItem(i, 3, new QTableWidgetItem(QString::number(period) + "s"));
+            totpTable->setItem(row, 3, new QTableWidgetItem(QString::number(period) + "s"));
             
             QTableWidgetItem *timeItem = new QTableWidgetItem(QString::number(timeLeft) + "s");
             timeItem->setTextAlignment(Qt::AlignCenter);
@@ -2716,7 +2979,12 @@ private slots:
             } else {
                 timeItem->setForeground(QBrush(QColor("#4CAF50")));
             }
-            totpTable->setItem(i, 4, timeItem);
+            totpTable->setItem(row, 4, timeItem);
+            
+            // v1.2.1: Category column
+            QTableWidgetItem *catItem = new QTableWidgetItem(category.isEmpty() ? QString("-") : category);
+            catItem->setTextAlignment(Qt::AlignCenter);
+            totpTable->setItem(row, 5, catItem);
         }
         
         totpTable->blockSignals(false);
@@ -2724,7 +2992,9 @@ private slots:
     
     // v1.2: Copy TOTP code to clipboard
     void copyTOTPCode(int row) {
-        if (row < 0 || row >= totpEntries.size()) return;
+        // v1.2.1: Map visible row to actual entry
+        int actualIdx = totpVisibleToActualIndex(row);
+        if (actualIdx < 0 || actualIdx >= totpEntries.size()) return;
         
         QTableWidgetItem *codeItem = totpTable->item(row, 2);
         if (!codeItem) return;
@@ -2738,7 +3008,7 @@ private slots:
             QApplication::clipboard()->clear();
         });
         QTimer::singleShot(31000, [this]() {
-            totpStatusLabel->setText("Codes refresh automatically every second.");
+            totpStatusLabel->setText("Codes refresh automatically every second. Drag rows to reorder.");
         });
     }
     
@@ -2746,12 +3016,15 @@ private slots:
     void saveTOTPEntries() {
         if (totpFilename.isEmpty()) totpFilename = VAULT_DIR + "/totp.dat";
         
-        // Serialize TOTP entries: count\nissuer|label|secret|period|digits\n...
+        // v1.2.1: Serialize TOTP entries: count\nissuer|label|secret|period|digits|category\n...
         QByteArray totpData;
         QTextStream stream(&totpData, QIODevice::WriteOnly);
         stream << totpEntries.size() << "\n";
         for (const QStringList &entry : totpEntries) {
-            stream << entry.join("|") << "\n";
+            // v1.2.1: Ensure category field exists (backward compat with v1.2 entries)
+            QStringList paddedEntry = entry;
+            while (paddedEntry.size() < 6) paddedEntry.append("");
+            stream << paddedEntry.join("|") << "\n";
         }
         stream.flush();
         
@@ -2837,12 +3110,335 @@ private slots:
         for (int i = 0; i < count; ++i) {
             QString rowLine = stream.readLine();
             QStringList fields = rowLine.split('|');
+            // v1.2.1: Accept 5-field (v1.2) or 6-field (v1.2.1) entries
             if (fields.size() >= 5) {
+                // Ensure 6 fields by padding with empty category if needed
+                while (fields.size() < 6) fields.append("");
                 totpEntries.append(fields);
             }
         }
         
         secureClear(plainTextData);
+    }
+    
+    // v1.2.1: Save TOTP categories to encrypted file
+    void saveTOTPCategories() {
+        if (totpCategoriesFilename.isEmpty()) totpCategoriesFilename = VAULT_DIR + "/totp_categories.dat";
+        
+        QByteArray catData;
+        QTextStream stream(&catData, QIODevice::WriteOnly);
+        stream << totpCategories.size() << "\n";
+        for (const QString &cat : totpCategories) {
+            stream << cat << "\n";
+        }
+        stream.flush();
+        
+        QByteArray salt(AES_SALT_SIZE, '\0');
+        QByteArray iv(AES_IV_SIZE, '\0');
+        RAND_bytes((unsigned char*)salt.data(), salt.size());
+        RAND_bytes((unsigned char*)iv.data(), iv.size());
+        
+        QByteArray derivedKey = deriveKey(masterKey, salt);
+        QByteArray encryptedData = encrypt(catData, derivedKey, iv);
+        
+        if (encryptedData.isEmpty()) {
+            secureClear(derivedKey);
+            secureClear(catData);
+            return;
+        }
+        
+        QByteArray mac = generateHMAC(encryptedData, derivedKey);
+        
+        QString tmpPath = totpCategoriesFilename + ".tmp";
+        QFile file(tmpPath);
+        if (file.open(QIODevice::WriteOnly)) {
+            file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+            file.write(VAULT_MAGIC, 4);
+            QDataStream versionStream(&file);
+            versionStream.setByteOrder(QDataStream::BigEndian);
+            versionStream << (quint16)VAULT_VERSION_11;
+            file.write(salt);
+            file.write(iv);
+            file.write(mac);
+            file.write(encryptedData);
+            file.close();
+            
+            QFile::remove(totpCategoriesFilename);
+            QFile::rename(tmpPath, totpCategoriesFilename);
+            
+            secureClear(derivedKey);
+            secureClear(catData);
+        }
+    }
+    
+    // v1.2.1: Load TOTP categories from encrypted file
+    void loadTOTPCategories() {
+        totpCategories.clear();
+        
+        QFile file(totpCategoriesFilename);
+        if (!file.open(QIODevice::ReadOnly)) return;
+        
+        QByteArray fullData = file.readAll();
+        file.close();
+        
+        if (fullData.size() < 6 || fullData.left(4) != VAULT_MAGIC) return;
+        
+        QByteArray salt = fullData.mid(6, AES_SALT_SIZE);
+        QByteArray iv = fullData.mid(6 + AES_SALT_SIZE, AES_IV_SIZE);
+        QByteArray mac = fullData.mid(6 + AES_SALT_SIZE + AES_IV_SIZE, AES_MAC_SIZE);
+        QByteArray encryptedData = fullData.mid(6 + AES_SALT_SIZE + AES_IV_SIZE + AES_MAC_SIZE);
+        
+        if (salt.size() != AES_SALT_SIZE || iv.size() != AES_IV_SIZE || encryptedData.isEmpty()) return;
+        
+        QByteArray derivedKey = deriveKey(masterKey, salt);
+        if (!verifyHMAC(encryptedData, mac, derivedKey)) {
+            secureClear(derivedKey);
+            return;
+        }
+        
+        QByteArray plainTextData = decrypt(encryptedData, derivedKey, iv);
+        secureClear(derivedKey);
+        
+        if (plainTextData.isEmpty()) return;
+        
+        QTextStream stream(&plainTextData, QIODevice::ReadOnly);
+        QString line = stream.readLine();
+        bool ok;
+        int count = line.toInt(&ok);
+        if (!ok) {
+            secureClear(plainTextData);
+            return;
+        }
+        
+        for (int i = 0; i < count; ++i) {
+            QString catLine = stream.readLine();
+            if (!catLine.isEmpty()) {
+                totpCategories.append(catLine);
+            }
+        }
+        
+        secureClear(plainTextData);
+        
+        // Refresh the category filter dropdown
+        refreshTOTPCategoryFilter();
+    }
+    
+    // v1.2.1: Refresh the category filter dropdown
+    void refreshTOTPCategoryFilter() {
+        if (!totpCategoryFilter) return;
+        
+        totpCategoryFilter->blockSignals(true);
+        QString currentSelection = totpCategoryFilter->currentData().toString();
+        totpCategoryFilter->clear();
+        totpCategoryFilter->addItem("All", "");
+        for (const QString &cat : totpCategories) {
+            totpCategoryFilter->addItem(cat, cat);
+        }
+        totpCategoryFilter->addItem("(Uncategorized)", "__uncat__");
+        
+        // Restore previous selection if possible
+        if (!currentSelection.isEmpty()) {
+            int idx = totpCategoryFilter->findData(currentSelection);
+            if (idx >= 0) totpCategoryFilter->setCurrentIndex(idx);
+        }
+        totpCategoryFilter->blockSignals(false);
+    }
+    
+    // v1.2.1: Search text changed
+    void onTOTPSearchChanged(const QString &text) {
+        totpCurrentSearchText = text;
+        refreshTOTPCodes();
+    }
+    
+    // v1.2.1: Category filter changed
+    void onTOTPCategoryFilterChanged(int index) {
+        if (!totpCategoryFilter) return;
+        QString data = totpCategoryFilter->itemData(index).toString();
+        if (data == "__uncat__") {
+            // Special: show entries with empty category
+            totpCurrentCategoryFilter = "__uncat__";
+        } else {
+            totpCurrentCategoryFilter = data;
+        }
+        refreshTOTPCodes();
+    }
+    
+    // v1.2.1: Get filtered indices considering the __uncat__ special case
+    QList<int> getFilteredTOTPIndices() const {
+        QList<int> indices;
+        QString searchText = totpCurrentSearchText.toLower();
+        QString catFilter = totpCurrentCategoryFilter;
+        
+        for (int i = 0; i < totpEntries.size(); ++i) {
+            const QStringList &entry = totpEntries[i];
+            QString issuer = entry.value(0);
+            QString label = entry.value(1);
+            QString category = entry.value(5);
+            
+            if (!searchText.isEmpty()) {
+                if (!issuer.toLower().contains(searchText) && !label.toLower().contains(searchText)) {
+                    continue;
+                }
+            }
+            
+            if (!catFilter.isEmpty()) {
+                if (catFilter == "__uncat__") {
+                    if (!category.isEmpty()) continue;
+                } else {
+                    if (category != catFilter) continue;
+                }
+            }
+            
+            indices.append(i);
+        }
+        return indices;
+    }
+    
+    // v1.2.1: Assign category to selected token
+    void assignTOTPCategory() {
+        QModelIndexList selection = totpTable->selectionModel()->selectedRows();
+        if (selection.isEmpty()) {
+            QMessageBox::warning(this, "Action Required", "Please select a token to categorize.");
+            return;
+        }
+        
+        int visibleRow = selection.first().row();
+        int actualIdx = totpVisibleToActualIndex(visibleRow);
+        if (actualIdx < 0 || actualIdx >= totpEntries.size()) return;
+        
+        // Build category selection dialog
+        QStringList items;
+        items << "(None)";
+        for (const QString &cat : totpCategories) {
+            items << cat;
+        }
+        
+        bool ok;
+        QString currentCat = totpEntries[actualIdx].value(5);
+        QString selectedItem = QInputDialog::getItem(this, "Set Category",
+            "Select or type a category for this token:", items,
+            currentCat.isEmpty() ? 0 : items.indexOf(currentCat), true, &ok);
+        
+        if (!ok) return;
+        
+        QString category = selectedItem.trimmed();
+        if (category == "(None)") category = "";
+        
+        // If new category typed, add it to categories
+        if (!category.isEmpty() && !totpCategories.contains(category)) {
+            totpCategories.append(category);
+            saveTOTPCategories();
+            refreshTOTPCategoryFilter();
+        }
+        
+        // Update the entry
+        totpEntries[actualIdx].replace(5, category);
+        // Ensure entry has 6 fields
+        while (totpEntries[actualIdx].size() < 6) totpEntries[actualIdx].append("");
+        if (totpEntries[actualIdx].size() > 6) totpEntries[actualIdx] = totpEntries[actualIdx].mid(0, 6);
+        
+        saveTOTPEntries();
+        refreshTOTPCodes();
+        totpStatusLabel->setText("Category updated.");
+        QTimer::singleShot(3000, [this]() {
+            totpStatusLabel->setText("Codes refresh automatically every second. Drag rows to reorder.");
+        });
+    }
+    
+    // v1.2.1: Add a new category
+    void addTOTPCategory() {
+        bool ok;
+        QString category = QInputDialog::getText(this, "Add Category",
+            "Enter new category name:", QLineEdit::Normal, "", &ok);
+        if (!ok || category.trimmed().isEmpty()) return;
+        
+        category = category.trimmed();
+        if (totpCategories.contains(category)) {
+            QMessageBox::information(this, "Already Exists", "This category already exists.");
+            return;
+        }
+        
+        totpCategories.append(category);
+        saveTOTPCategories();
+        refreshTOTPCategoryFilter();
+        QMessageBox::information(this, "Category Added", "Category '" + category + "' has been added.");
+    }
+    
+    // v1.2.1: Remove a category
+    void removeTOTPCategory() {
+        if (totpCategories.isEmpty()) {
+            QMessageBox::information(this, "No Categories", "There are no categories to remove.");
+            return;
+        }
+        
+        bool ok;
+        QString category = QInputDialog::getItem(this, "Remove Category",
+            "Select category to remove:", totpCategories, 0, false, &ok);
+        if (!ok || category.isEmpty()) return;
+        
+        // Remove from categories list
+        totpCategories.removeAll(category);
+        saveTOTPCategories();
+        refreshTOTPCategoryFilter();
+        
+        // Clear this category from all entries
+        for (int i = 0; i < totpEntries.size(); ++i) {
+            if (totpEntries[i].value(5) == category) {
+                totpEntries[i].replace(5, "");
+            }
+        }
+        saveTOTPEntries();
+        refreshTOTPCodes();
+        
+        QMessageBox::information(this, "Category Removed",
+            "Category '" + category + "' has been removed. Tokens in this category are now uncategorized.");
+    }
+    
+    // v1.2.1: Handle drag-and-drop to reorder TOTP entries
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        if (watched == totpTable && event->type() == QEvent::Drop) {
+            // Capture the drop event, handle reordering ourselves
+            QDropEvent *dropEvent = static_cast<QDropEvent*>(event);
+            
+            // Get the target row
+            int targetRow = totpTable->rowAt(dropEvent->position().toPoint().y());
+            
+            // Get selected source row
+            QModelIndexList selection = totpTable->selectionModel()->selectedRows();
+            if (selection.isEmpty() || targetRow < 0) {
+                event->ignore();
+                return true;
+            }
+            
+            int sourceVisibleRow = selection.first().row();
+            int sourceIdx = totpVisibleToActualIndex(sourceVisibleRow);
+            int targetIdx = totpVisibleToActualIndex(targetRow);
+            
+            if (sourceIdx < 0 || targetIdx < 0 || sourceIdx == targetIdx) {
+                event->ignore();
+                return true;
+            }
+            
+            // Only allow reordering when no filter is active (1:1 mapping)
+            if (!totpCurrentSearchText.isEmpty() || !totpCurrentCategoryFilter.isEmpty()) {
+                QMessageBox::information(this, "Filter Active",
+                    "Please clear the search and category filter before reordering tokens.");
+                event->ignore();
+                return true;
+            }
+            
+            // Move the entry in totpEntries
+            QStringList movedEntry = totpEntries.takeAt(sourceIdx);
+            if (targetIdx > sourceIdx) targetIdx--; // Adjust for removal
+            totpEntries.insert(targetIdx, movedEntry);
+            
+            saveTOTPEntries();
+            refreshTOTPCodes();
+            
+            event->ignore(); // We handled it ourselves
+            return true;
+        }
+        return QWidget::eventFilter(watched, event);
     }
     
     // v1.2: ===== SECURITY SCORE PAGE =====
@@ -3289,7 +3885,7 @@ private slots:
         QTextStream out(&file);
         
         if (selectedFormat.startsWith("PassManager JSON")) {
-            // PassManager native JSON format
+            // PassManager native JSON format (v1.2.1: includes category)
             out << "[\n";
             for (int i = 0; i < totpEntries.size(); ++i) {
                 const QStringList &entry = totpEntries[i];
@@ -3298,7 +3894,8 @@ private slots:
                 out << "    \"label\": \"" << entry.value(1).replace('"', "\\\"") << "\",\n";
                 out << "    \"secret\": \"" << entry.value(2).replace('"', "\\\"") << "\",\n";
                 out << "    \"period\": " << entry.value(3, "30") << ",\n";
-                out << "    \"digits\": " << entry.value(4, "6") << "\n";
+                out << "    \"digits\": " << entry.value(4, "6") << ",\n";
+                out << "    \"category\": \"" << entry.value(5).replace('"', "\\\"") << "\"\n";
                 out << "  }";
                 if (i < totpEntries.size() - 1) out << ",";
                 out << "\n";
@@ -3402,7 +3999,8 @@ private slots:
                         if (!parsed.secret.isEmpty()) {
                             QStringList entry;
                             entry << parsed.issuer << parsed.label << parsed.secret
-                                  << QString::number(parsed.period) << QString::number(parsed.digits);
+                                  << QString::number(parsed.period) << QString::number(parsed.digits)
+                                  << ""; // v1.2.1: category (empty for imported)
                             totpEntries.append(entry);
                             imported++;
                         }
@@ -3429,18 +4027,21 @@ private slots:
                       << match.captured(1)  // name (label)
                       << match.captured(3)  // secret
                       << match.captured(5)  // period
-                      << match.captured(4); // digits
+                      << match.captured(4)  // digits
+                      << ""; // v1.2.1: category (empty for imported)
                 totpEntries.append(entry);
                 imported++;
             }
         } else {
-            // Try PassManager JSON format (array of objects with issuer/label/secret/period/digits)
+            // Try PassManager JSON format (array of objects with issuer/label/secret/period/digits/category)
+            // v1.2.1: Also try to capture optional category field
             QRegularExpression entryRegex(
                 "\\{[^}]*\"issuer\"\\s*:\\s*\"([^\"]*)\"[^}]*"
                 "\"label\"\\s*:\\s*\"([^\"]*)\"[^}]*"
                 "\"secret\"\\s*:\\s*\"([^\"]*)\"[^}]*"
                 "\"period\"\\s*:\\s*(\\d+)[^}]*"
                 "\"digits\"\\s*:\\s*(\\d+)"
+                "(?:[^}]*\"category\"\\s*:\\s*\"([^\"]*)\")?"
             );
             QRegularExpressionMatchIterator it = entryRegex.globalMatch(content);
             while (it.hasNext()) {
@@ -3450,14 +4051,23 @@ private slots:
                       << match.captured(2)  // label
                       << match.captured(3)  // secret
                       << match.captured(4)  // period
-                      << match.captured(5); // digits
+                      << match.captured(5)  // digits
+                      << match.captured(6); // v1.2.1: category (may be empty)
                 totpEntries.append(entry);
                 imported++;
+                
+                // v1.2.1: If imported category is new, add it to categories list
+                QString importedCat = match.captured(6);
+                if (!importedCat.isEmpty() && !totpCategories.contains(importedCat)) {
+                    totpCategories.append(importedCat);
+                }
             }
         }
         
         if (imported > 0) {
             saveTOTPEntries();
+            saveTOTPCategories(); // v1.2.1: Save any new categories from import
+            refreshTOTPCategoryFilter(); // v1.2.1: Update category dropdown
             refreshTOTPCodes();
             QMessageBox::information(this, "Import Complete",
                 QString("%1 2FA entries imported.").arg(imported));
@@ -3639,6 +4249,238 @@ private:
         );
         searchNextBtn->setObjectName("searchNextBtn");
         searchPrevBtn->setObjectName("searchPrevBtn");
+    }
+    
+    // v1.2.1: Check for updates from Codeberg releases API
+    void checkForUpdates() {
+        // Show checking status
+        QLabel *statusLbl = findChild<QLabel*>("updateStatusLabel");
+        if (statusLbl) {
+            statusLbl->setText("Checking for updates...");
+            statusLbl->setStyleSheet("QLabel { color: #FFAA00; font-size: 10pt; background: transparent; }");
+        }
+        
+        QNetworkRequest request{QUrl(CODEBERG_API_URL)};
+        request.setHeader(QNetworkRequest::UserAgentHeader, "PassManager/1.2.1");
+        request.setRawHeader("Accept", "application/json");
+        networkManager->get(request);
+    }
+    
+    // v1.2.1: Handle update check reply from Codeberg
+    void onUpdateCheckReply() {
+        // This is connected to networkManager::finished, but we use the sender pattern below
+    }
+    
+    // v1.2.1: Handle the network reply
+    void handleUpdateReply(QNetworkReply *reply) {
+        // Only handle release API check replies here, not download replies
+        // Download replies are handled by their own lambda connections
+        QUrl requestUrl = reply->request().url();
+        if (!requestUrl.toString().contains("/releases/latest")) {
+            // This is a download reply - handled by lambda, just return
+            return;
+        }
+        
+        QLabel *statusLbl = findChild<QLabel*>("updateStatusLabel");
+        
+        reply->deleteLater();
+        
+        if (reply->error() != QNetworkReply::NoError) {
+            QString errMsg = reply->errorString();
+            if (statusLbl) {
+                statusLbl->setText("Check failed: " + errMsg);
+                statusLbl->setStyleSheet("QLabel { color: #CF6679; font-size: 10pt; background: transparent; }");
+            }
+            QMessageBox::warning(this, "Update Check Failed",
+                "Could not check for updates.\n\nError: " + errMsg +
+                "\n\nYou can check manually at:\n" + CODEBERG_RELEASES_URL);
+            return;
+        }
+        
+        QByteArray data = reply->readAll();
+        QJsonDocument doc = QJsonDocument::fromJson(data);
+        QJsonObject release = doc.object();
+        
+        if (release.isEmpty() || !release.contains("tag_name")) {
+            if (statusLbl) {
+                statusLbl->setText("No releases found.");
+                statusLbl->setStyleSheet("QLabel { color: #A0A0A0; font-size: 10pt; background: transparent; }");
+            }
+            return;
+        }
+        
+        QString tagName = release.value("tag_name").toString();
+        QString tagNameStripped = tagName.startsWith("v") ? tagName.mid(1) : tagName;
+        QString releaseName = release.value("name").toString();
+        QString releaseUrl = release.value("html_url").toString();
+        QString body = release.value("body").toString();
+        QJsonArray assets = release.value("assets").toArray();
+        
+        // Compare versions
+        if (!isVersionNewer(tagNameStripped, APP_VERSION)) {
+            if (statusLbl) {
+                statusLbl->setText("You are running the latest version (" + APP_VERSION + ").");
+                statusLbl->setStyleSheet("QLabel { color: #4CAF50; font-size: 10pt; background: transparent; }");
+            }
+            QMessageBox::information(this, "No Updates Available",
+                QString("You are running PassManager v%1.\n\nThis is the latest version.").arg(APP_VERSION));
+            return;
+        }
+        
+        // New version available!
+        if (statusLbl) {
+            statusLbl->setText("Update available: v" + tagNameStripped);
+            statusLbl->setStyleSheet("QLabel { color: #2962FF; font-size: 10pt; background: transparent; font-weight: bold; }");
+        }
+        
+        // Find download URLs for assets
+        QString debUrl, appimageUrl, exeUrl;
+        for (const QJsonValue &assetVal : assets) {
+            QJsonObject asset = assetVal.toObject();
+            QString fname = asset.value("name").toString().toLower();
+            QString url = asset.value("browser_download_url").toString();
+            if (fname.endsWith(".deb")) debUrl = url;
+            else if (fname.endsWith(".appimage")) appimageUrl = url;
+            else if (fname.endsWith(".exe")) exeUrl = url;
+        }
+        
+        // Build the update dialog
+        QString infoText = QString(
+            "<h3>PassManager v%1 is available!</h3>"
+            "<p><b>Your version:</b> v%2<br>"
+            "<b>Latest version:</b> v%1</p>"
+            "<p><b>Release name:</b> %3</p>"
+            "<p><b>What's new:</b></p>"
+            "<p style='white-space: pre-wrap; max-height: 200px; overflow: hidden;'>%4</p>"
+            "<p><a href='%5'>View release on Codeberg</a></p>"
+        ).arg(tagNameStripped, APP_VERSION, releaseName, 
+              body.left(800).toHtmlEscaped(), releaseUrl);
+        
+        QMessageBox msg(this);
+        msg.setWindowTitle("Update Available");
+        msg.setIcon(QMessageBox::Information);
+        msg.setText(infoText);
+        
+        // Add download buttons based on available assets
+        QPushButton *downloadDebBtn = nullptr;
+        QPushButton *downloadAppImageBtn = nullptr;
+        QPushButton *downloadExeBtn = nullptr;
+        QPushButton *openBrowserBtn = nullptr;
+        
+        if (!debUrl.isEmpty()) {
+            downloadDebBtn = msg.addButton("Download .deb", QMessageBox::AcceptRole);
+        }
+        if (!appimageUrl.isEmpty()) {
+            downloadAppImageBtn = msg.addButton("Download .AppImage", QMessageBox::AcceptRole);
+        }
+        if (!exeUrl.isEmpty()) {
+            downloadExeBtn = msg.addButton("Download .exe (Windows)", QMessageBox::AcceptRole);
+        }
+        openBrowserBtn = msg.addButton("Open in Browser", QMessageBox::ActionRole);
+        msg.addButton("Close", QMessageBox::RejectRole);
+        
+        msg.exec();
+        
+        QAbstractButton *clicked = msg.clickedButton();
+        if (clicked == openBrowserBtn) {
+            QDesktopServices::openUrl(QUrl(releaseUrl));
+        } else if (clicked == downloadDebBtn) {
+            downloadUpdateAsset(debUrl, "passmanager_" + tagNameStripped + ".deb");
+        } else if (clicked == downloadAppImageBtn) {
+            downloadUpdateAsset(appimageUrl, "PassManager-v" + tagNameStripped + "-x86_64.AppImage");
+        } else if (clicked == downloadExeBtn) {
+            downloadUpdateAsset(exeUrl, "PassManager-Setup-v" + tagNameStripped + ".exe");
+        }
+    }
+    
+    // v1.2.1: Download an update asset to the user's home Downloads directory
+    void downloadUpdateAsset(const QString &url, const QString &filename) {
+        QString downloadDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+        if (downloadDir.isEmpty()) downloadDir = QDir::homePath();
+        QString destPath = downloadDir + "/" + filename;
+        
+        // Check if file already exists
+        if (QFile::exists(destPath)) {
+            QMessageBox::StandardButton reply = QMessageBox::question(this,
+                "File Exists", "File already exists:\n" + destPath + "\n\nOverwrite?",
+                QMessageBox::Yes | QMessageBox::No);
+            if (reply != QMessageBox::Yes) return;
+            QFile::remove(destPath);
+        }
+        
+        // Show progress dialog
+        QProgressDialog *progress = new QProgressDialog("Downloading " + filename + "...", "Cancel", 0, 100, this);
+        progress->setWindowTitle("Downloading Update");
+        progress->setWindowModality(Qt::ApplicationModal);
+        progress->setMinimumDuration(0);
+        progress->setValue(0);
+        progress->show();
+        
+        // Start download
+        QNetworkRequest request{QUrl(url)};
+        request.setHeader(QNetworkRequest::UserAgentHeader, "PassManager/1.2.1");
+        QNetworkReply *dlReply = networkManager->get(request);
+        
+        // Store for later use
+        pendingDownloadUrl = url;
+        pendingDownloadDest = destPath;
+        
+        // Connect progress
+        connect(dlReply, &QNetworkReply::downloadProgress, this, [progress](qint64 received, qint64 total) {
+            if (total > 0) {
+                progress->setMaximum(100);
+                progress->setValue(int(received * 100 / total));
+            } else {
+                progress->setMaximum(0); // Indeterminate
+            }
+        });
+        
+        connect(progress, &QProgressDialog::canceled, [dlReply]() {
+            dlReply->abort();
+        });
+        
+        connect(dlReply, &QNetworkReply::finished, this, [this, dlReply, destPath, progress, filename]() {
+            progress->close();
+            progress->deleteLater();
+            
+            dlReply->deleteLater();
+            
+            if (dlReply->error() != QNetworkReply::NoError) {
+                if (dlReply->error() != QNetworkReply::OperationCanceledError) {
+                    QMessageBox::warning(this, "Download Failed",
+                        "Could not download file.\n\nError: " + dlReply->errorString());
+                }
+                return;
+            }
+            
+            // Save the downloaded data
+            QByteArray fileData = dlReply->readAll();
+            QFile file(destPath);
+            if (file.open(QIODevice::WriteOnly)) {
+                file.write(fileData);
+                file.close();
+                
+                QMessageBox::information(this, "Download Complete",
+                    QString("Downloaded to:\n%1\n\nYou can install it from there.").arg(destPath));
+            } else {
+                QMessageBox::warning(this, "Save Failed",
+                    "Could not save file to:\n" + destPath + "\n\nCheck permissions.");
+            }
+        });
+    }
+    
+    // v1.2.1: Compare version strings - returns true if 'remote' is newer than 'local'
+    static bool isVersionNewer(const QString &remote, const QString &local) {
+        QStringList remoteParts = remote.split('.');
+        QStringList localParts = local.split('.');
+        int maxLen = qMax(remoteParts.size(), localParts.size());
+        for (int i = 0; i < maxLen; ++i) {
+            int r = (i < remoteParts.size()) ? remoteParts[i].toInt() : 0;
+            int l = (i < localParts.size()) ? localParts[i].toInt() : 0;
+            if (r > l) return true;
+            if (r < l) return false;
+        }
+        return false; // Equal
     }
 }; // End of PasswordApp Class
 
